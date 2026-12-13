@@ -550,13 +550,19 @@ impl State {
             event.key_code(),
             event.state(),
             |this, mods, keysym| {
+                let key_code = keysym.raw_code();
+                if pressed {
+                    // A source can disappear without filtering its final release.
+                    this.niri.suppressed_keys.remove(&key_code);
+                    this.niri.pending_release_binds.remove(&key_code);
+                }
+
                 // Start/stop compositor-side key repeat.
                 //
                 // We do it here inside the input_intercept() filter closure because by now
                 // input_intercept() had reconciled keys from different keyboard `source`s.
                 //
-                // Keys that are consumed_by_a11y don't make it to suppressed_keys,
-                // so we need to check for it explicitly.
+                // Accessibility grabs should not start client key repeat.
                 //
                 // !pressed is not strictly needed but it's good to have just in case
                 // (it can only cancel an ongoing repeat).
@@ -586,7 +592,6 @@ impl State {
                     );
                 }
 
-                let key_code = keysym.raw_code();
                 let modifiers = modifiers_from_state(*mods);
 
                 // When resolving a bind, we can try three keysyms:
@@ -699,6 +704,7 @@ impl State {
                         return bind_intercept_result(bind, forward);
                     }
 
+                    this.niri.suppressed_keys.insert(key_code);
                     return ShouldInterceptResult::InterceptOnly;
                 }
 
@@ -929,15 +935,47 @@ impl State {
         self.do_action(action, allowed_when_locked, time);
     }
 
-    /// Forgets all held inputs, running the release actions of anything that was still held.
+    /// Releases held physical keys and runs pending release actions.
     pub fn release_held_inputs(&mut self, time: InputTime) {
+        let binds = self.take_held_input_releases(time);
+        self.run_held_input_releases(binds, time);
+    }
+
+    pub(crate) fn take_held_input_releases(&mut self, time: InputTime) -> Vec<Bind> {
         let mut binds = Vec::new();
-        binds.extend(
-            self.niri
-                .pending_release_binds
-                .drain()
-                .map(|(_, bind)| bind),
-        );
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        for key in keyboard.pressed_keys() {
+            // Unlike release_source(), this doesn't send releases for intercepted presses.
+            let Some((result, mods_changed)) = keyboard.input_intercept(
+                KeyboardSource::MAIN,
+                self,
+                key,
+                KeyState::Released,
+                |this, _, _| {
+                    released_key_intercept_result(
+                        &mut this.niri.suppressed_keys,
+                        &mut this.niri.pending_release_binds,
+                        key,
+                    )
+                },
+            ) else {
+                continue;
+            };
+
+            if result.should_forward() {
+                keyboard.input_forward(
+                    self,
+                    key,
+                    KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    mods_changed,
+                );
+            } else if mods_changed {
+                keyboard.advertise_modifier_state(self);
+            }
+            binds.extend(result.into_bind());
+        }
         binds.extend(
             self.niri
                 .pending_mouse_release_binds
@@ -953,7 +991,10 @@ impl State {
 
         // Forget the rest of the input state: the releases will never arrive.
         self.niri.clear_input_state();
+        binds
+    }
 
+    pub(crate) fn run_held_input_releases(&mut self, binds: Vec<Bind>, time: InputTime) {
         for bind in binds {
             self.handle_bind(bind, false, time);
         }
