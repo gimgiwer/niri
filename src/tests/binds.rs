@@ -5,6 +5,8 @@ use niri_config::{Action, BoundAction, Config};
 use smithay::backend::input::{InputEvent, InputTime, KeyState, Keycode};
 use smithay::input::keyboard::keysyms::{KEY_Shift_L, KEY_Super_L, KEY_q, KEY_w, KEY_KP_1};
 use smithay::input::keyboard::xkb::Keymap;
+use smithay::input::keyboard::{FilterResult, KeyboardSource};
+use smithay::utils::SERIAL_COUNTER;
 use wayland_client::protocol::wl_pointer;
 use wayland_client::protocol::wl_surface::WlSurface;
 
@@ -238,6 +240,175 @@ fn run_f(f: &mut Fixture, id: ClientId, surface: &WlSurface, input: &str) -> Str
 fn run(config: &str, input: &str) -> String {
     let (mut f, id, surface) = set_up(config);
     run_f(&mut f, id, &surface, input)
+}
+
+const CLEANUP_XKB: &str = r#"
+    input {
+        keyboard {
+            xkb {
+                rules "evdev"
+                model "pc105"
+                layout "us"
+                variant "basic"
+                options "caps:capslock"
+            }
+        }
+    }
+"#;
+
+#[test]
+fn suspend_and_vt_release_physical_keys_without_releasing_suppressed_keys() {
+    let config = format!(
+        r#"{CLEANUP_XKB}
+        binds {{
+            Shift+F1 {{
+                press {{ close-window; }}
+                release {{ center-column; }}
+            }}
+        }}
+        "#
+    );
+
+    // The headless backend cannot change VT or suspend the host.
+    for action in [Action::Suspend, Action::ChangeVt(2)] {
+        let (mut f, id, surface) = set_up(&config);
+        let events = run_f(&mut f, id, &surface, "+CAPS +LFSH +FK01");
+        assert!(events.contains("surface key pressed: 58\n"), "{events}");
+        assert!(events.contains("surface key pressed: 42\n"), "{events}");
+        assert!(!events.contains("surface key pressed: 59\n"), "{events}");
+        assert_eq!(f.niri().test_action_count, 1);
+
+        f.niri_state().do_action(action, false, InputTime::now());
+        f.roundtrip(id);
+        let events = run_f(&mut f, id, &surface, "");
+        assert!(events.contains("surface key released: 58\n"), "{events}");
+        assert!(events.contains("surface key released: 42\n"), "{events}");
+        assert!(!events.contains("surface key released: 59\n"), "{events}");
+        assert_eq!(f.niri().test_action_count, 2);
+
+        f.niri_state().release_held_inputs(InputTime::now());
+        f.roundtrip(id);
+        let events = run_f(&mut f, id, &surface, "-FK01 -LFSH -CAPS");
+        assert!(!events.contains("surface key released"), "{events}");
+        assert_eq!(f.niri().test_action_count, 2);
+
+        let events = run_f(&mut f, id, &surface, "+AE12 -AE12 +AD01 -AD01");
+        assert!(events.contains("+AE12  21 XK_equal\n"), "{events}");
+        assert!(events.contains("+AD01  24 XK_Q\n"), "{events}");
+        let events = run_f(&mut f, id, &surface, "+CAPS -CAPS +AD01 -AD01");
+        assert!(events.contains("+AD01  24 XK_q\n"), "{events}");
+    }
+}
+
+#[test]
+fn running_captured_releases_does_not_release_new_keys() {
+    let config = format!("{CLEANUP_XKB} binds {{ F1 {{ release {{ close-window; }}; }}; }}");
+    let (mut f, id, surface) = set_up(&config);
+    run_f(&mut f, id, &surface, "+FK01");
+
+    let time = InputTime::now();
+    let releases = f.niri_state().take_held_input_releases(time);
+    let events = run_f(&mut f, id, &surface, "+LFSH");
+    assert!(events.contains("surface key pressed: 42\n"), "{events}");
+    assert_eq!(f.niri().test_action_count, 0);
+
+    f.niri_state().run_held_input_releases(releases, time);
+    let events = run_f(&mut f, id, &surface, "+AE12 -AE12 -LFSH");
+    assert!(events.contains("+AE12  21 XK_plus\n"), "{events}");
+    assert_eq!(events.matches("surface key released: 42\n").count(), 1);
+    assert_eq!(f.niri().test_action_count, 1);
+
+    f.niri_state().release_held_inputs(time);
+    assert_eq!(f.niri().test_action_count, 1);
+}
+
+#[test]
+fn releasing_physical_keys_preserves_the_caps_lock_layout() {
+    let config = CLEANUP_XKB
+        .replace("layout \"us\"", "layout \"us,ru\"")
+        .replace("variant \"basic\"", "variant \"basic,winkeys\"")
+        .replace("caps:capslock", "grp:caps_toggle");
+    let (mut f, id, surface) = set_up(&config);
+    let events = run_f(&mut f, id, &surface, "+CAPS");
+    assert!(events.contains("group=1"), "{events}");
+
+    f.niri_state().release_held_inputs(InputTime::now());
+    f.roundtrip(id);
+    let events = run_f(&mut f, id, &surface, "+AD01 -AD01");
+    assert!(events.contains("surface key released: 58\n"), "{events}");
+    assert!(events.contains("XK_Cyrillic_shorti"), "{events}");
+
+    let events = run_f(&mut f, id, &surface, "+CAPS -CAPS +AD01 -AD01");
+    assert!(events.contains("group=0"), "{events}");
+    assert!(events.contains("+AD01  24 XK_q\n"), "{events}");
+}
+
+fn send_auxiliary_key(f: &mut Fixture, source: KeyboardSource, key: u32, state: KeyState) {
+    let keyboard = f.niri().seat.get_keyboard().unwrap();
+    keyboard.input_from_source(
+        source,
+        f.niri_state(),
+        Keycode::new(key),
+        state,
+        SERIAL_COUNTER.next_serial(),
+        InputTime::now(),
+        |_, _, _| FilterResult::<()>::Forward,
+    );
+}
+
+#[test]
+fn releasing_physical_keys_preserves_auxiliary_holders() {
+    let (mut f, id, surface) = set_up(CLEANUP_XKB);
+    let events = run_f(&mut f, id, &surface, "+LFSH +AD01");
+    assert!(events.contains("surface key pressed: 42\n"), "{events}");
+
+    let source = KeyboardSource::new_auxiliary();
+    send_auxiliary_key(&mut f, source, 50, KeyState::Pressed);
+
+    f.niri_state().release_held_inputs(InputTime::now());
+    f.roundtrip(id);
+    let events = run_f(&mut f, id, &surface, "+AE12 -AE12");
+    assert!(events.contains("surface key released: 16\n"), "{events}");
+    assert!(!events.contains("surface key released: 42\n"), "{events}");
+    assert!(events.contains("+AE12  21 XK_plus\n"), "{events}");
+
+    send_auxiliary_key(&mut f, source, 50, KeyState::Released);
+    f.roundtrip(id);
+    let events = run_f(&mut f, id, &surface, "+AE12 -AE12");
+    assert_eq!(events.matches("surface key released: 42\n").count(), 1);
+    assert!(events.contains("+AE12  21 XK_equal\n"), "{events}");
+}
+
+#[test]
+fn fresh_press_does_not_inherit_bind_state_from_a_removed_source() {
+    let config = format!(
+        r#"{CLEANUP_XKB}
+        binds {{
+            Shift+F1 {{
+                press {{ close-window; }}
+                release {{ center-column; }}
+            }}
+        }}
+        "#
+    );
+    let (mut f, id, surface) = set_up(&config);
+    let events = run_f(&mut f, id, &surface, "+LFSH +FK01");
+    assert!(!events.contains("surface key pressed: 59\n"), "{events}");
+    assert_eq!(f.niri().test_action_count, 1);
+
+    let source = KeyboardSource::new_auxiliary();
+    send_auxiliary_key(&mut f, source, 67, KeyState::Pressed);
+    run_f(&mut f, id, &surface, "-FK01 -LFSH");
+    // Virtual keyboard teardown releases the last holder without the compositor's filter.
+    let keyboard = f.niri().seat.get_keyboard().unwrap();
+    keyboard.release_source(f.niri_state(), source);
+    f.roundtrip(id);
+    run_f(&mut f, id, &surface, "");
+
+    let events = run_f(&mut f, id, &surface, "+FK01 -FK01");
+    assert!(events.contains("surface key pressed: 59\n"), "{events}");
+    assert!(events.contains("surface key released: 59\n"), "{events}");
+    assert_eq!(f.niri().test_action_count, 1);
 }
 
 #[test]
