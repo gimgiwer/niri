@@ -55,6 +55,96 @@ fn capture(
 }
 
 #[test]
+fn client_shadow_is_cropped_without_cropping_the_popup() {
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::{
+        Anchor, Gravity,
+    };
+
+    let mut config = Config::default();
+    config.layout.shadow.on = false;
+    let mut f = Fixture::with_config(config);
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
+
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(id);
+
+    let window = f.client(id).window(&surface);
+    let red = window
+        .spbm
+        .create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &window.qh, ());
+    window.surface.attach(Some(&red), 0, 0);
+    window.set_size(120, 124);
+    window.xdg_surface.set_window_geometry(8, 6, 100, 100);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    let no_shadows = WindowScreenshotRule {
+        include_shadows: Some(false),
+        ..Default::default()
+    };
+    let with_shadows = WindowScreenshotRule {
+        include_shadows: Some(true),
+        ..Default::default()
+    };
+    let (size, pixels) = capture(&mut f, with_shadows).unwrap();
+    assert_eq!(size, Size::from((120, 124)));
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    assert_eq!(
+        capture(&mut f, no_shadows).unwrap().0,
+        Size::from((100, 100))
+    );
+
+    let c = f.client(id);
+    let parent = c.window(&surface).xdg_surface.clone();
+    let base = c.state.xdg_wm_base.as_ref().unwrap();
+    let positioner = base.create_positioner(&c.qh, ());
+    positioner.set_size(20, 20);
+    positioner.set_anchor_rect(0, 0, 100, 100);
+    positioner.set_anchor(Anchor::TopRight);
+    positioner.set_gravity(Gravity::BottomRight);
+
+    let pop_surface = c
+        .state
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&c.qh, ());
+    let xdg = base.get_xdg_surface(&pop_surface, &c.qh, client::Popup);
+    let _popup = xdg.get_popup(Some(&parent), &positioner, &c.qh, ());
+    positioner.destroy();
+    let viewport = c
+        .state
+        .viewporter
+        .as_ref()
+        .unwrap()
+        .get_viewport(&pop_surface, &c.qh, ());
+    let green =
+        c.state
+            .spbm
+            .as_ref()
+            .unwrap()
+            .create_u32_rgba_buffer(0, u32::MAX, 0, u32::MAX, &c.qh, ());
+    pop_surface.commit();
+    f.double_roundtrip(id);
+
+    viewport.set_destination(20, 20);
+    pop_surface.attach(Some(&green), 0, 0);
+    pop_surface.commit();
+    f.double_roundtrip(id);
+
+    let (size, pixels) = capture(&mut f, no_shadows).unwrap();
+    assert_eq!(size, Size::from((120, 100)));
+    let pixel = |x: usize, y: usize| &pixels[4 * (y * 120 + x)..][..4];
+    assert_eq!(pixel(99, 50), &[255, 0, 0, 255]);
+    assert_eq!(pixel(110, 50), &[0, 0, 0, 0]);
+    assert_eq!(pixel(110, 10), &[0, 255, 0, 255]);
+}
+
+#[test]
 fn padding_preserves_window_transparency() {
     let mut f = set_up_with_border(6.);
     let (size, pixels) = capture(
