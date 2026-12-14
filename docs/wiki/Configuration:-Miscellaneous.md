@@ -134,8 +134,8 @@ screenshot {
     // "transparent" (default), "desktop" / "wallpaper", or a color string.
     window-background "transparent"
 
-    // Whether window screenshots include drop shadows.
-    // Defaults to false.
+    // Keep client and compositor shadows. With false, crop the window
+    // to its declared geometry without clipping popups.
     include-shadows false
 
     // Outer canvas padding in logical pixels:
