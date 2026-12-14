@@ -1005,7 +1005,7 @@ window-rule {
 Override window screenshot options for matching windows:
 
 - `window-background`: `"transparent"`, `"desktop"` / `"wallpaper"`, or a color string like `"#1a1b26"`.
-- `include-shadows`: `true` or `false`.
+- `include-shadows`: with `true`, keep client and compositor shadows. With `false`, crop the window to its declared geometry without clipping popups.
 - `padding`: logical pixels (single number, pair `top/bottom left/right`, or four values `top right bottom left`).
 - `padding-background`: canvas fill outside the window (`"transparent"`, `"desktop"`, or color).
 
