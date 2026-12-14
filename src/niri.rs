@@ -16,9 +16,11 @@ use calloop::futures::Scheduler;
 use niri_config::debug::PreviewRender;
 use niri_config::input::XkbFile;
 use niri_config::output::MaxBpc;
+use niri_config::utils::MergeWith as _;
 use niri_config::window_rule::VrrRule;
 use niri_config::{
-    Bind, Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
+    Bind, Config, FloatOrInt, GradientInterpolation, Key, Modifiers, OutputName,
+    ScreenshotBackground, TrackLayout, WarpMouseToFocusMode, WindowScreenshotRule,
     WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
@@ -169,9 +171,11 @@ use crate::protocols::output_management::OutputManagementManagerState;
 use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::protocols::xx_hotkey::XxHotkeyManagerState;
 use crate::render_helpers::blur::BlurOptions;
+use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
@@ -6984,6 +6988,59 @@ impl Niri {
             .context("error saving screenshot")
     }
 
+    fn render_desktop_background<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        output: &Output,
+        mapped: &Mapped,
+        push: &mut dyn FnMut(OutputRenderElements<R>),
+    ) {
+        let layer_map = layer_map_for_output(output);
+        self.render_layer_normal(
+            ctx.r(),
+            None,
+            &layer_map,
+            Layer::Background,
+            XrayPos::default(),
+            false,
+            &mut |elem| push(elem.into()),
+        );
+
+        let ws = self
+            .layout
+            .workspaces()
+            .find_map(|(_, _, ws)| ws.windows().any(|w| w.id() == mapped.id()).then_some(ws))
+            .or_else(|| {
+                self.layout
+                    .monitors()
+                    .find(|m| m.output() == output)
+                    .and_then(|mon| mon.workspaces_with_render_geo().next().map(|(ws, _)| ws))
+            });
+
+        if let Some(ws) = ws {
+            push(ws.render_background().into());
+        }
+
+        self.render_layer_normal(
+            ctx.r(),
+            None,
+            &layer_map,
+            Layer::Background,
+            XrayPos::default(),
+            true,
+            &mut |elem| push(elem.into()),
+        );
+
+        let state = self.output_state.get(output).unwrap();
+        let backdrop = SolidColorRenderElement::from_buffer(
+            &state.backdrop_buffer,
+            Point::new(0., 0.),
+            1.,
+            Kind::Unspecified,
+        );
+        push(backdrop.into());
+    }
+
     pub fn screenshot_window(
         &self,
         renderer: &mut GlesRenderer,
@@ -6993,6 +7050,20 @@ impl Niri {
         show_pointer: bool,
         path: Option<String>,
     ) -> anyhow::Result<()> {
+        let (size, pixels) =
+            self.render_window_screenshot(renderer, output, mapped, show_pointer, None)?;
+        self.save_screenshot(size, pixels, write_to_disk, path)
+            .context("error saving screenshot")
+    }
+
+    pub(crate) fn render_window_screenshot(
+        &self,
+        renderer: &mut GlesRenderer,
+        output: &Output,
+        mapped: &Mapped,
+        show_pointer: bool,
+        options: Option<WindowScreenshotRule>,
+    ) -> anyhow::Result<(Size<i32, Physical>, Vec<u8>)> {
         let target = RenderTarget::ScreenCapture;
         if target.should_hide(mapped.rules().block_out_from) {
             // We won't have any elements to render. Saving a fully transparent picture is odd.
@@ -7000,6 +7071,12 @@ impl Niri {
         }
 
         let _span = tracy_client::span!("Niri::screenshot_window");
+
+        let mut resolved = self.config.borrow().screenshot.clone();
+        resolved.merge_with(&mapped.rules().screenshot);
+        if let Some(opts) = options {
+            resolved.merge_with(&opts);
+        }
 
         let scale = Scale::from(output.current_scale().fractional_scale());
         let alpha =
@@ -7009,9 +7086,8 @@ impl Niri {
                 mapped.rules().opacity.unwrap_or(1.).clamp(0., 1.)
             };
 
-        let mut elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
-
-        // Add pointer if requested and it's over this window.
+        // Pointer elements (top-most).
+        let mut pointer_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
         if show_pointer {
             if let Some((_, win_pos)) = self.pointer_pos_for_window_cast(mapped) {
                 // Pointer elements are at output-local physical coords.
@@ -7019,49 +7095,192 @@ impl Niri {
                 let pos = win_pos.to_physical_precise_round(scale).upscale(-1);
                 self.render_pointer(renderer, output, &mut |elem| {
                     let elem = RelocateRenderElement::from_element(elem, pos, Relocate::Relative);
-                    elements.push(elem.into());
+                    pointer_elements.push(elem.into());
                 });
             }
         }
-        let pointer_count = elements.len();
 
-        let ctx = RenderCtx {
+        let mut ctx = RenderCtx {
             renderer,
             target,
             xray: None,
         };
+        let mut window_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
         mapped.render(
-            ctx,
+            ctx.r(),
             mapped.window.geometry().loc.to_f64(),
             scale,
             alpha,
             XrayPos::default(),
-            &mut |elem| elements.push(elem.into()),
+            &mut |elem| window_elements.push(elem.into()),
         );
 
-        // The pointer is not included in encompassing_geo because we don't want it to expand the
-        // screenshot size.
-        let geo = encompassing_geo(scale, elements.iter().skip(pointer_count));
+        let win_geo = mapped.window.geometry();
+        let win_size = win_geo.size.to_f64();
+        let win_loc = win_geo.loc.to_f64();
+        let win_geo_phys = Rectangle::new(win_loc, win_size).to_physical_precise_round(scale);
+
+        let mut shadow_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
+        if resolved.include_shadows {
+            if let Some(tile) = self.layout.find_tile_for_window(&mapped.window) {
+                let shadow_loc = match tile.visual_border_width() {
+                    Some(width) => win_loc - Point::from((width, width)),
+                    None => win_loc,
+                };
+                let draw_behind_window = match resolved.window_background {
+                    ScreenshotBackground::Transparent => false,
+                    ScreenshotBackground::Color(color) => color.a > 0.,
+                    ScreenshotBackground::Desktop => true,
+                };
+                tile.render_shadow(ctx.renderer, shadow_loc, draw_behind_window, &mut |elem| {
+                    shadow_elements.push(elem.into());
+                });
+            }
+        }
+
+        let base_geo =
+            encompassing_geo(scale, window_elements.iter().chain(shadow_elements.iter()));
+
+        let pad = resolved.padding;
+        let pad_l = (pad.left.max(0.0) * scale.x).round() as i32;
+        let pad_r = (pad.right.max(0.0) * scale.x).round() as i32;
+        let pad_t = (pad.top.max(0.0) * scale.y).round() as i32;
+        let pad_b = (pad.bottom.max(0.0) * scale.y).round() as i32;
+
+        let padded = |size: i32, before, after| {
+            size.checked_add(before)
+                .and_then(|n| n.checked_add(after))
+                .context("screenshot dimensions overflow")
+        };
+        let canvas_size = Size::new(
+            padded(base_geo.size.w, pad_l, pad_r)?,
+            padded(base_geo.size.h, pad_t, pad_b)?,
+        );
+        // Bound the RGBA readback before allocating the offscreen texture.
+        let area = i64::from(canvas_size.w) * i64::from(canvas_size.h);
+        ensure!(
+            area <= 64 * 1024 * 1024,
+            "window screenshot exceeds 64 megapixels"
+        );
+        let canvas_loc = Point::new(
+            base_geo
+                .loc
+                .x
+                .checked_sub(pad_l)
+                .context("screenshot x offset overflow")?,
+            base_geo
+                .loc
+                .y
+                .checked_sub(pad_t)
+                .context("screenshot y offset overflow")?,
+        );
+        let canvas = Rectangle::new(canvas_loc, canvas_size);
+        let padding = if resolved.padding_background == ScreenshotBackground::Transparent {
+            Vec::new()
+        } else {
+            canvas.subtract_rects([win_geo_phys])
+        };
+
+        let mut desktop = Vec::new();
+        if resolved.window_background == ScreenshotBackground::Desktop
+            || (!padding.is_empty() && resolved.padding_background == ScreenshotBackground::Desktop)
+        {
+            let pos = self
+                .layout
+                .window_pos_in_wallpaper(output, &mapped.window)
+                .context("cannot locate the window in its desktop wallpaper")?;
+            let shift = win_geo_phys.loc - pos.to_physical_precise_round(scale);
+            self.render_desktop_background(ctx.r(), output, mapped, &mut |elem| {
+                desktop.push(RelocateRenderElement::from_element(
+                    elem,
+                    shift,
+                    Relocate::Relative,
+                ));
+            });
+        }
+        let crop_desktop = |rect| {
+            desktop.iter().filter_map(move |elem| {
+                CropRenderElement::from_element(elem, scale, rect)
+                    .map(WindowScreenshotRenderElement::from)
+            })
+        };
+
+        let mut window_bg_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
+        match resolved.window_background {
+            ScreenshotBackground::Transparent => {}
+            ScreenshotBackground::Color(col) => {
+                let corner_radius = mapped.geometry_corner_radius();
+                if BorderRenderElement::has_shader(ctx.renderer) {
+                    let elem = BorderRenderElement::new(
+                        win_size,
+                        Rectangle::from_size(win_size),
+                        GradientInterpolation::default(),
+                        col,
+                        col,
+                        0.,
+                        Rectangle::from_size(win_size),
+                        0.,
+                        corner_radius,
+                        scale.x as f32,
+                        1.,
+                    )
+                    .with_location(win_loc);
+                    window_bg_elements.push(elem.into());
+                } else {
+                    let buffer = SolidColorBuffer::new(win_size, col);
+                    let elem = SolidColorRenderElement::from_buffer(
+                        &buffer,
+                        win_loc,
+                        1.,
+                        Kind::Unspecified,
+                    );
+                    window_bg_elements.push(elem.into());
+                }
+            }
+            ScreenshotBackground::Desktop => window_bg_elements.extend(crop_desktop(win_geo_phys)),
+        }
+
+        let mut elements = pointer_elements;
+        elements.extend(window_elements);
+        elements.extend(window_bg_elements);
+        elements.extend(shadow_elements);
+        for rect in padding {
+            match resolved.padding_background {
+                ScreenshotBackground::Transparent => {}
+                ScreenshotBackground::Color(col) => {
+                    let rect = rect.to_f64().to_logical(scale);
+                    let buffer = SolidColorBuffer::new(rect.size, col);
+                    let elem = SolidColorRenderElement::from_buffer(
+                        &buffer,
+                        rect.loc,
+                        1.,
+                        Kind::Unspecified,
+                    );
+                    elements.push(elem.into());
+                }
+                ScreenshotBackground::Desktop => elements.extend(crop_desktop(rect)),
+            }
+        }
+
         let elements = elements.iter().rev().map(|elem| {
-            RelocateRenderElement::from_element(elem, geo.loc.upscale(-1), Relocate::Relative)
+            RelocateRenderElement::from_element(elem, canvas_loc.upscale(-1), Relocate::Relative)
         });
         let pixels = render_to_vec(
-            renderer,
-            geo.size,
+            ctx.renderer,
+            canvas_size,
             scale,
             Transform::Normal,
             Fourcc::Abgr8888,
             elements,
         )?;
 
-        self.save_screenshot(geo.size, pixels, write_to_disk, path)
-            .context("error saving screenshot")
+        Ok((canvas_size, pixels))
     }
 
     pub fn save_screenshot(
         &self,
         size: Size<i32, Physical>,
-        pixels: Vec<u8>,
+        mut pixels: Vec<u8>,
         write_to_disk: bool,
         path_arg: Option<String>,
     ) -> anyhow::Result<()> {
@@ -7113,7 +7332,7 @@ impl Niri {
             let mut buf = vec![];
 
             let w = std::io::Cursor::new(&mut buf);
-            if let Err(err) = write_png_rgba8(w, size.w as u32, size.h as u32, &pixels) {
+            if let Err(err) = write_png_rgba8(w, size.w as u32, size.h as u32, &mut pixels) {
                 warn!("error encoding screenshot image: {err:?}");
                 return;
             }
@@ -7258,7 +7477,7 @@ impl Niri {
         let copy = renderer
             .map_texture(&mapping)
             .context("error mapping texture")?;
-        let pixels = copy.to_vec();
+        let mut pixels = copy.to_vec();
 
         let path = make_screenshot_path(&self.config.borrow())
             .ok()
@@ -7280,7 +7499,8 @@ impl Niri {
             };
 
             let w = std::io::BufWriter::new(file);
-            if let Err(err) = write_png_rgba8(w, geo.size.w as u32, geo.size.h as u32, &pixels) {
+            if let Err(err) = write_png_rgba8(w, geo.size.w as u32, geo.size.h as u32, &mut pixels)
+            {
                 warn!("error encoding screenshot image: {err:?}");
                 return;
             }
@@ -8052,11 +8272,14 @@ niri_render_elements! {
     }
 }
 
-niri_render_elements! {
-    WindowScreenshotRenderElement<R> => {
-        Layout = LayoutElementRenderElement<R>,
-        Pointer = RelocateRenderElement<PointerRenderElements<R>>,
-    }
+smithay::backend::renderer::element::render_elements! {
+    WindowScreenshotRenderElement<='a, GlesRenderer>;
+    Layout = LayoutElementRenderElement<GlesRenderer>,
+    Pointer = RelocateRenderElement<PointerRenderElements<GlesRenderer>>,
+    Shadow = ShadowRenderElement,
+    Border = BorderRenderElement,
+    SolidColor = SolidColorRenderElement,
+    Desktop = CropRenderElement<&'a RelocateRenderElement<OutputRenderElements<GlesRenderer>>>,
 }
 
 niri_render_elements! {
