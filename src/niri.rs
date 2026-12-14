@@ -7049,9 +7049,10 @@ impl Niri {
         write_to_disk: bool,
         show_pointer: bool,
         path: Option<String>,
+        options: Option<WindowScreenshotRule>,
     ) -> anyhow::Result<()> {
         let (size, pixels) =
-            self.render_window_screenshot(renderer, output, mapped, show_pointer, None)?;
+            self.render_window_screenshot(renderer, output, mapped, show_pointer, options)?;
         self.save_screenshot(size, pixels, write_to_disk, path)
             .context("error saving screenshot")
     }
@@ -7105,20 +7106,27 @@ impl Niri {
             target,
             xray: None,
         };
+        let win_geo = mapped.window.geometry();
+        let win_size = win_geo.size.to_f64();
+        let win_loc = win_geo.loc.to_f64();
+        let win_geo_phys = Rectangle::new(win_loc, win_size).to_physical_precise_round(scale);
+
         let mut window_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
-        mapped.render(
+        mapped.render_popups(
             ctx.r(),
-            mapped.window.geometry().loc.to_f64(),
+            win_loc,
             scale,
             alpha,
             XrayPos::default(),
             &mut |elem| window_elements.push(elem.into()),
         );
-
-        let win_geo = mapped.window.geometry();
-        let win_size = win_geo.size.to_f64();
-        let win_loc = win_geo.loc.to_f64();
-        let win_geo_phys = Rectangle::new(win_loc, win_size).to_physical_precise_round(scale);
+        mapped.render_normal(ctx.r(), win_loc, scale, alpha, &mut |elem| {
+            if resolved.include_shadows {
+                window_elements.push(elem.into());
+            } else if let Some(elem) = CropRenderElement::from_element(elem, scale, win_geo_phys) {
+                window_elements.push(elem.into());
+            }
+        });
 
         let mut shadow_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
         if resolved.include_shadows {
@@ -8275,6 +8283,7 @@ niri_render_elements! {
 smithay::backend::renderer::element::render_elements! {
     WindowScreenshotRenderElement<='a, GlesRenderer>;
     Layout = LayoutElementRenderElement<GlesRenderer>,
+    ClippedWindow = CropRenderElement<LayoutElementRenderElement<GlesRenderer>>,
     Pointer = RelocateRenderElement<PointerRenderElements<GlesRenderer>>,
     Shadow = ShadowRenderElement,
     Border = BorderRenderElement,

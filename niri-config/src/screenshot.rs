@@ -350,6 +350,32 @@ mod tests {
 
     #[test]
     fn reject_invalid_screenshot_options() {
+        for id in [None, Some(42)] {
+            for (background, padding, outside) in [
+                ("invalid", "1", "transparent"),
+                ("desktop", "1 2 3", "transparent"),
+                ("desktop", "left=NaN", "transparent"),
+                ("desktop", "inf", "transparent"),
+                ("desktop", "2147483647", "transparent"),
+                ("desktop", "1", "invalid"),
+            ] {
+                let action = niri_ipc::Action::ScreenshotWindow {
+                    id,
+                    write_to_disk: false,
+                    show_pointer: false,
+                    path: None,
+                    include_shadows: None,
+                    window_background: Some(background.into()),
+                    padding: Some(padding.into()),
+                    padding_background: Some(outside.into()),
+                };
+                assert!(
+                    crate::Action::try_from(action).is_err(),
+                    "{background} {padding} {outside}"
+                );
+            }
+        }
+
         assert!(Config::parse_mem("screenshot { padding 2147483647; }").is_err());
         assert!(Config::parse_mem("screenshot { padding left=2147483647; }").is_err());
     }
