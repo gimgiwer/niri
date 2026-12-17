@@ -13,10 +13,12 @@ Niri initializes a secondary renderer when it first enables a desktop output on 
 
 When a secondary GPU becomes idle, niri drops its renderer so its EGL allocations do not prevent runtime suspend.
 
-Niri opens the render node in the background before adding or resuming a secondary GPU. Connector probing and modesetting still run on the compositor thread.
+Niri opens the render node in the background before adding or resuming a secondary GPU. Opening the node can succeed while the GPU is still asleep. Connector probing, EGL initialization, and modesetting still run on the compositor thread.
 
 For NVIDIA devices detected through the DRM sysfs driver link, niri keeps the secondary renderer and skips idle suspend when video memory preservation is disabled or its setting cannot be read.
 The setting is `NVreg_PreserveVideoMemoryAllocations=1` (shown as `PreserveVideoMemoryAllocations` in `/proc/driver/nvidia/params`).
+
+If an output is detected but stays disabled and the log reports an EGL initialization error, check whether niri inherited `__EGL_VENDOR_LIBRARY_FILENAMES`. Restricting EGL to Mesa can prevent niri from using a display wired to an NVIDIA GPU. To apply the restriction only to programs launched by niri, set it in the `environment` block and let the compositor discover EGL vendors automatically. Changes to the compositor's own environment require restarting niri.
 
 If secondary outputs fail to light up or render correctly, try the [`disable-idle-drm-device-suspend`](./Configuration:-Debug-Options.md#disable-idle-drm-device-suspend) debug flag:
 
