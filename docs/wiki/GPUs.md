@@ -13,6 +13,8 @@ Niri initializes a secondary renderer when it first enables a desktop output on 
 
 When a secondary GPU becomes idle, niri drops its renderer so its EGL allocations do not prevent runtime suspend.
 
+When you switch back from another virtual terminal, niri can leave a suspended GPU asleep if its last scan found all displays disconnected. Niri checks again if the device changed while you were away or the system went to sleep.
+
 Niri opens the render node in the background before adding or resuming a secondary GPU. Opening the node can succeed while the GPU is still asleep. Connector probing, EGL initialization, and modesetting still run on the compositor thread.
 
 For NVIDIA devices detected through the DRM sysfs driver link, niri keeps the secondary renderer and skips idle suspend when video memory preservation is disabled or its setting cannot be read.
