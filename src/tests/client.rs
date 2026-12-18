@@ -15,6 +15,8 @@ use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -34,6 +36,7 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_display::WlDisplay;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
@@ -575,7 +578,11 @@ impl LayerSurface {
     }
 
     pub fn attach_new_buffer(&self) {
-        let buffer = self.spbm.create_u32_rgba_buffer(0, 0, 0, 0, &self.qh, ());
+        self.attach_rgba_buffer([0; 4]);
+    }
+
+    pub(super) fn attach_rgba_buffer(&self, [r, g, b, a]: [u32; 4]) {
+        let buffer = self.spbm.create_u32_rgba_buffer(r, g, b, a, &self.qh, ());
         self.surface.attach(Some(&buffer), 0, 0);
     }
 
@@ -875,6 +882,7 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
     }
 }
 
+wayland_client::delegate_noop!(State: WlRegion);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerV1);
 
@@ -918,6 +926,27 @@ impl Dispatch<XdgSurface, ()> for State {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+wayland_client::delegate_noop!(State: ignore XdgPopup);
+wayland_client::delegate_noop!(State: XdgPositioner);
+
+pub(super) struct Popup;
+
+impl Dispatch<XdgSurface, Popup> for State {
+    fn event(
+        _state: &mut Self,
+        surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &Popup,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let xdg_surface::Event::Configure { serial } = event else {
+            unreachable!();
+        };
+        surface.ack_configure(serial);
     }
 }
 

@@ -4,7 +4,7 @@ use knuffel::errors::DecodeError;
 
 use crate::appearance::Color;
 use crate::misc::ScreenshotPath;
-use crate::utils::MergeWith;
+use crate::utils::{FloatOrInt, MergeWith};
 
 /// Background for screenshot captures.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -54,27 +54,6 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for ScreenshotBackg
     }
 }
 
-impl<S: knuffel::traits::ErrorSpan> knuffel::Decode<S> for ScreenshotBackground {
-    fn decode_node(
-        node: &knuffel::ast::SpannedNode<S>,
-        ctx: &mut knuffel::decode::Context<S>,
-    ) -> Result<Self, DecodeError<S>> {
-        let mut iter = node.arguments.iter();
-        let val = iter
-            .next()
-            .ok_or_else(|| DecodeError::missing(node, "argument is required"))?;
-        let res = knuffel::traits::DecodeScalar::decode(val, ctx)?;
-        if let Some(extra) = iter.next() {
-            ctx.emit_error(DecodeError::unexpected(
-                &extra.literal,
-                "argument",
-                "unexpected extra argument",
-            ));
-        }
-        Ok(res)
-    }
-}
-
 /// Padding around screenshot captures.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScreenshotPadding {
@@ -84,8 +63,10 @@ pub struct ScreenshotPadding {
     pub left: f64,
 }
 
+const MAX_PADDING: i32 = 65535;
+
 impl ScreenshotPadding {
-    pub const ZERO: Self = Self {
+    const ZERO: Self = Self {
         top: 0.,
         right: 0.,
         bottom: 0.,
@@ -102,7 +83,7 @@ impl ScreenshotPadding {
         }
     }
 
-    pub const fn symmetric(vertical: f64, horizontal: f64) -> Self {
+    const fn symmetric(vertical: f64, horizontal: f64) -> Self {
         let v = if vertical < 0. { 0. } else { vertical };
         let h = if horizontal < 0. { 0. } else { horizontal };
         Self {
@@ -127,10 +108,15 @@ impl FromStr for ScreenshotPadding {
     type Err = miette::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-        if s.is_empty() {
-            return Ok(Self::ZERO);
-        }
+        let parse = |s: &str| {
+            let value: f64 = s
+                .parse()
+                .map_err(|e| miette::miette!("invalid padding value '{s}': {e}"))?;
+            if !(-f64::from(MAX_PADDING)..=f64::from(MAX_PADDING)).contains(&value) {
+                return Err(miette::miette!("padding value '{s}' is out of range"));
+            }
+            Ok(value.max(0.))
+        };
 
         if s.contains('=') {
             let mut padding = Self::ZERO;
@@ -140,10 +126,7 @@ impl FromStr for ScreenshotPadding {
                         "invalid padding token '{token}', expected key=value"
                     ));
                 };
-                let val: f64 = v
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding value '{v}': {e}"))?;
-                let val = val.max(0.);
+                let val = parse(v)?;
                 match k {
                     "top" => padding.top = val,
                     "right" => padding.right = val,
@@ -160,37 +143,15 @@ impl FromStr for ScreenshotPadding {
             .filter(|p| !p.is_empty())
             .collect();
 
-        match parts.len() {
-            1 => {
-                let v: f64 = parts[0]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                Ok(Self::uniform(v))
-            }
-            2 => {
-                let v: f64 = parts[0]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                let h: f64 = parts[1]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                Ok(Self::symmetric(v, h))
-            }
-            4 => {
-                let top: f64 = parts[0]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                let right: f64 = parts[1]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                let bottom: f64 = parts[2]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                let left: f64 = parts[3]
-                    .parse()
-                    .map_err(|e| miette::miette!("invalid padding: {e}"))?;
-                Ok(Self::new(top, right, bottom, left))
-            }
+        match parts.as_slice() {
+            [all] => Ok(Self::uniform(parse(all)?)),
+            [v, h] => Ok(Self::symmetric(parse(v)?, parse(h)?)),
+            [top, right, bottom, left] => Ok(Self::new(
+                parse(top)?,
+                parse(right)?,
+                parse(bottom)?,
+                parse(left)?,
+            )),
             _ => Err(miette::miette!(
                 "expected 1, 2, or 4 padding values, got {}",
                 parts.len()
@@ -207,7 +168,6 @@ where
         node: &knuffel::ast::SpannedNode<S>,
         ctx: &mut knuffel::decode::Context<S>,
     ) -> Result<Self, DecodeError<S>> {
-        // Check for unexpected type name.
         if let Some(type_name) = &node.type_name {
             ctx.emit_error(DecodeError::unexpected(
                 type_name,
@@ -216,7 +176,6 @@ where
             ));
         }
 
-        // Check for unexpected children.
         for child in node.children.as_ref().map(|lst| &lst[..]).unwrap_or(&[]) {
             ctx.emit_error(DecodeError::unexpected(
                 child,
@@ -225,89 +184,38 @@ where
             ));
         }
 
-        let decode_f64_val =
-            |val: &knuffel::ast::Value<S>, ctx: &mut knuffel::decode::Context<S>| -> f64 {
-                if let Some(typ) = &val.type_name {
-                    ctx.emit_error(DecodeError::TypeName {
-                        span: typ.span().clone(),
-                        found: Some((**typ).clone()),
-                        expected: knuffel::errors::ExpectedType::no_type(),
-                        rust_type: "f64",
-                    });
-                }
-
-                match *val.literal {
-                    knuffel::ast::Literal::Int(ref x) => match i64::try_from(x) {
-                        Ok(x) => x as f64,
-                        Err(err) => {
-                            ctx.emit_error(DecodeError::conversion(&val.literal, err));
-                            0.
-                        }
-                    },
-                    knuffel::ast::Literal::Decimal(ref x) => match x.try_into() {
-                        Ok(x) => x,
-                        Err(err) => {
-                            ctx.emit_error(DecodeError::conversion(&val.literal, err));
-                            0.
-                        }
-                    },
-                    _ => {
-                        ctx.emit_error(DecodeError::scalar_kind(
-                            knuffel::decode::Kind::Int,
-                            &val.literal,
-                        ));
-                        0.
-                    }
-                }
-            };
-
-        let mut padding = Self::ZERO;
-        let mut iter_args = node.arguments.iter();
-
-        if let Some(first_arg) = iter_args.next() {
-            let v1 = decode_f64_val(first_arg, ctx);
-            if let Some(second_arg) = iter_args.next() {
-                let v2 = decode_f64_val(second_arg, ctx);
-                if let Some(third_arg) = iter_args.next() {
-                    let v3 = decode_f64_val(third_arg, ctx);
-                    let fourth_arg = iter_args.next().ok_or_else(|| {
-                        DecodeError::missing(node, "either 1, 2, or 4 arguments are required")
-                    })?;
-                    let v4 = decode_f64_val(fourth_arg, ctx);
-
-                    if let Some(val) = iter_args.next() {
-                        ctx.emit_error(DecodeError::unexpected(
-                            &val.literal,
-                            "argument",
-                            "unexpected extra argument",
-                        ));
-                    }
-
-                    padding = Self::new(v1, v2, v3, v4);
-                } else {
-                    padding = Self::symmetric(v1, v2);
-                }
-            } else {
-                padding = Self::uniform(v1);
+        let mut decode = |value| {
+            use knuffel::traits::DecodeScalar;
+            FloatOrInt::<{ -MAX_PADDING }, MAX_PADDING>::decode(value, ctx).map(|v| v.0.max(0.))
+        };
+        let mut padding = match node.arguments.as_slice() {
+            [] if !node.properties.is_empty() => Self::ZERO,
+            [all] => Self::uniform(decode(all)?),
+            [v, h] => Self::symmetric(decode(v)?, decode(h)?),
+            [top, right, bottom, left] => {
+                Self::new(decode(top)?, decode(right)?, decode(bottom)?, decode(left)?)
             }
-        } else if node.properties.is_empty() {
-            return Err(DecodeError::missing(
-                node,
-                "padding requires either 1, 2, or 4 arguments, or properties",
-            ));
-        }
+            _ => {
+                return Err(DecodeError::missing(
+                    node,
+                    "padding requires either 1, 2, or 4 arguments, or properties",
+                ))
+            }
+        };
 
         for (name, val) in &node.properties {
             match &***name {
-                "top" => padding.top = decode_f64_val(val, ctx).max(0.),
-                "right" => padding.right = decode_f64_val(val, ctx).max(0.),
-                "bottom" => padding.bottom = decode_f64_val(val, ctx).max(0.),
-                "left" => padding.left = decode_f64_val(val, ctx).max(0.),
-                name_str => ctx.emit_error(DecodeError::unexpected(
-                    name,
-                    "property",
-                    format!("unexpected property `{}`", name_str.escape_default()),
-                )),
+                "top" => padding.top = decode(val)?,
+                "right" => padding.right = decode(val)?,
+                "bottom" => padding.bottom = decode(val)?,
+                "left" => padding.left = decode(val)?,
+                name_str => {
+                    return Err(DecodeError::unexpected(
+                        name,
+                        "property",
+                        format!("unexpected property `{}`", name_str.escape_default()),
+                    ))
+                }
             }
         }
 
@@ -346,15 +254,15 @@ impl Default for Screenshot {
 #[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
 pub(crate) struct ScreenshotPart {
     #[knuffel(child)]
-    pub(crate) path: Option<ScreenshotPath>,
+    path: Option<ScreenshotPath>,
     #[knuffel(child, unwrap(argument))]
-    pub(crate) window_background: Option<ScreenshotBackground>,
+    window_background: Option<ScreenshotBackground>,
     #[knuffel(child, unwrap(argument))]
-    pub(crate) include_shadows: Option<bool>,
+    include_shadows: Option<bool>,
     #[knuffel(child)]
-    pub(crate) padding: Option<ScreenshotPadding>,
+    padding: Option<ScreenshotPadding>,
     #[knuffel(child, unwrap(argument))]
-    pub(crate) padding_background: Option<ScreenshotBackground>,
+    padding_background: Option<ScreenshotBackground>,
 }
 
 impl MergeWith<ScreenshotPart> for Screenshot {
@@ -420,34 +328,56 @@ mod tests {
         assert!("invalid_color_xyz".parse::<ScreenshotBackground>().is_err());
     }
 
+    fn edges(padding: ScreenshotPadding) -> [f64; 4] {
+        [padding.top, padding.right, padding.bottom, padding.left]
+    }
+
     #[test]
     fn test_screenshot_padding_from_str() {
-        assert_eq!(
-            "32".parse::<ScreenshotPadding>().unwrap(),
-            ScreenshotPadding::uniform(32.0)
-        );
-        assert_eq!(
-            "24 32".parse::<ScreenshotPadding>().unwrap(),
-            ScreenshotPadding::symmetric(24.0, 32.0)
-        );
-        assert_eq!(
-            "10 20 30 40".parse::<ScreenshotPadding>().unwrap(),
-            ScreenshotPadding::new(10.0, 20.0, 30.0, 40.0)
-        );
-        assert_eq!(
-            "top=16 right=32 bottom=24 left=32"
-                .parse::<ScreenshotPadding>()
-                .unwrap(),
-            ScreenshotPadding::new(16.0, 32.0, 24.0, 32.0)
-        );
-        assert_eq!(
-            "top=-10 left=-5 right=20 bottom=0"
-                .parse::<ScreenshotPadding>()
-                .unwrap(),
-            ScreenshotPadding::new(0.0, 20.0, 0.0, 0.0)
-        );
+        for (input, expected) in [
+            ("32", [32.; 4]),
+            ("24 32", [24., 32., 24., 32.]),
+            ("10 20 30 40", [10., 20., 30., 40.]),
+            ("top=16 right=32 bottom=24 left=32", [16., 32., 24., 32.]),
+            ("top=-10 left=-5 right=20 bottom=0", [0., 20., 0., 0.]),
+        ] {
+            let padding = input.parse::<ScreenshotPadding>().unwrap();
+            assert_eq!(edges(padding), expected, "{input}");
+        }
         assert!("top=10 invalid_param".parse::<ScreenshotPadding>().is_err());
         assert!("10 20 30".parse::<ScreenshotPadding>().is_err());
+    }
+
+    #[test]
+    fn reject_invalid_screenshot_options() {
+        for id in [None, Some(42)] {
+            for (background, padding, outside) in [
+                ("invalid", "1", "transparent"),
+                ("desktop", "1 2 3", "transparent"),
+                ("desktop", "left=NaN", "transparent"),
+                ("desktop", "inf", "transparent"),
+                ("desktop", "2147483647", "transparent"),
+                ("desktop", "1", "invalid"),
+            ] {
+                let action = niri_ipc::Action::ScreenshotWindow {
+                    id,
+                    write_to_disk: false,
+                    show_pointer: false,
+                    path: None,
+                    include_shadows: None,
+                    window_background: Some(background.into()),
+                    padding: Some(padding.into()),
+                    padding_background: Some(outside.into()),
+                };
+                assert!(
+                    crate::Action::try_from(action).is_err(),
+                    "{background} {padding} {outside}"
+                );
+            }
+        }
+
+        assert!(Config::parse_mem("screenshot { padding 2147483647; }").is_err());
+        assert!(Config::parse_mem("screenshot { padding left=2147483647; }").is_err());
     }
 
     #[test]
@@ -478,7 +408,7 @@ mod tests {
             ScreenshotBackground::Desktop
         );
         assert!(config.screenshot.include_shadows);
-        assert_eq!(config.screenshot.padding, ScreenshotPadding::uniform(32.0));
+        assert_eq!(edges(config.screenshot.padding), [32.; 4]);
         assert_eq!(
             config.screenshot.padding_background,
             ScreenshotBackground::Color(Color::from_rgba8_unpremul(0x12, 0x34, 0x56, 0xff))
@@ -487,67 +417,16 @@ mod tests {
 
     #[test]
     fn test_parse_screenshot_padding_variations() {
-        let uniform = Config::parse_mem(
-            r##"
-            screenshot {
-                padding 40
-            }
-            "##,
-        )
-        .unwrap();
-        assert_eq!(uniform.screenshot.padding, ScreenshotPadding::uniform(40.0));
-
-        let symmetric = Config::parse_mem(
-            r##"
-            screenshot {
-                padding 20 30
-            }
-            "##,
-        )
-        .unwrap();
-        assert_eq!(
-            symmetric.screenshot.padding,
-            ScreenshotPadding::symmetric(20.0, 30.0)
-        );
-
-        let four_args = Config::parse_mem(
-            r##"
-            screenshot {
-                padding 10 20 30 40
-            }
-            "##,
-        )
-        .unwrap();
-        assert_eq!(
-            four_args.screenshot.padding,
-            ScreenshotPadding::new(10.0, 20.0, 30.0, 40.0)
-        );
-
-        let properties = Config::parse_mem(
-            r##"
-            screenshot {
-                padding top=15 right=25 bottom=35 left=45
-            }
-            "##,
-        )
-        .unwrap();
-        assert_eq!(
-            properties.screenshot.padding,
-            ScreenshotPadding::new(15.0, 25.0, 35.0, 45.0)
-        );
-
-        let override_props = Config::parse_mem(
-            r##"
-            screenshot {
-                padding 50 top=12 left=14
-            }
-            "##,
-        )
-        .unwrap();
-        assert_eq!(
-            override_props.screenshot.padding,
-            ScreenshotPadding::new(12.0, 50.0, 50.0, 14.0)
-        );
+        for (input, expected) in [
+            ("40", [40.; 4]),
+            ("20 30", [20., 30., 20., 30.]),
+            ("10 20 30 40", [10., 20., 30., 40.]),
+            ("top=15 right=25 bottom=35 left=45", [15., 25., 35., 45.]),
+            ("50 top=12 left=14", [12., 50., 50., 14.]),
+        ] {
+            let config = Config::parse_mem(&format!("screenshot {{ padding {input}; }}")).unwrap();
+            assert_eq!(edges(config.screenshot.padding), expected, "{input}");
+        }
     }
 
     #[test]
@@ -604,8 +483,8 @@ mod tests {
         );
         assert_eq!(rule.screenshot.include_shadows, Some(false));
         assert_eq!(
-            rule.screenshot.padding,
-            Some(ScreenshotPadding::symmetric(16.0, 24.0))
+            rule.screenshot.padding.map(edges),
+            Some([16., 24., 16., 24.])
         );
         assert_eq!(
             rule.screenshot.padding_background,
@@ -629,7 +508,7 @@ mod tests {
 
         assert_eq!(screenshot.window_background, ScreenshotBackground::Desktop);
         assert!(screenshot.include_shadows);
-        assert_eq!(screenshot.padding, ScreenshotPadding::uniform(24.0));
+        assert_eq!(edges(screenshot.padding), [24.; 4]);
         assert_eq!(
             screenshot.padding_background,
             ScreenshotBackground::Color(Color::from_rgba8_unpremul(1, 2, 3, 255))

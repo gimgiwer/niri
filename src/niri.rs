@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
@@ -49,6 +49,7 @@ use smithay::desktop::{
     find_popup_root_surface, layer_map_for_output, LayerMap, LayerSurface, PopupGrab, PopupManager,
     PopupUngrabStrategy, Space, Window, WindowSurfaceType,
 };
+use smithay::input::keyboard::repeat::KeyRepeat;
 use smithay::input::keyboard::{KeymapFile, Layout as KeyboardLayout, LedState, XkbConfig};
 use smithay::input::pointer::{
     CursorIcon, CursorImageStatus, CursorImageSurfaceData, Focus,
@@ -191,7 +192,7 @@ use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
-use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
+use crate::utils::spawning::{self, CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
 use crate::utils::watcher::Watcher;
 use crate::utils::xwayland::satellite::Satellite;
@@ -204,11 +205,6 @@ use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
 
 const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
-
-// We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
-// second, so with the worst timing the maximum interval between two frame callbacks for a surface
-// should be ~1.995 seconds.
-const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
 
 /// How long to keep ignoring the power key after waking up.
 ///
@@ -254,6 +250,9 @@ pub struct Niri {
 
     /// Whether the at-startup=true window rules are active.
     pub is_at_startup: bool,
+
+    /// Reconsider the default monitor once the initial GPU probes finish.
+    pub(crate) startup_focus_pending: bool,
 
     /// Clock for driving animations.
     pub clock: Clock,
@@ -384,6 +383,7 @@ pub struct Niri {
     pub pending_tablet_release_binds: HashMap<u32, Bind>,
     pub bind_cooldown_timers: HashMap<Key, RegistrationToken>,
     pub bind_repeat_timer: Option<RegistrationToken>,
+    pub key_repeat: KeyRepeat<State>,
     pub keyboard_focus: KeyboardFocus,
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
@@ -559,6 +559,7 @@ pub struct OutputState {
     ///    would occur, based on the last presentation time and output refresh interval. Sequence
     ///    is incremented in that timer, before attempting a redraw or sending frame callbacks.
     pub frame_callback_sequence: u32,
+    last_drag_overlap: bool,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
@@ -783,6 +784,7 @@ impl KeyboardFocus {
 pub struct State {
     pub backend: Backend,
     pub niri: Niri,
+    pub spawner: spawning::Spawner,
 }
 
 impl State {
@@ -815,6 +817,8 @@ impl State {
             Backend::Tty(tty)
         };
 
+        let spawner = spawning::Spawner::new();
+
         let mut niri = Niri::new(
             config.clone(),
             event_loop,
@@ -826,7 +830,11 @@ impl State {
         );
         backend.init(&mut niri);
 
-        let mut state = Self { backend, niri };
+        let mut state = Self {
+            backend,
+            niri,
+            spawner,
+        };
 
         // Load the xkb_file config option if set by the user.
         state.load_xkb_file();
@@ -880,6 +888,13 @@ impl State {
     fn refresh(&mut self) {
         let _span = tracy_client::span!("State::refresh");
 
+        if self.niri.startup_focus_pending
+            && !matches!(&self.backend, Backend::Tty(tty) if tty.has_pending_outputs())
+        {
+            self.niri.startup_focus_pending = false;
+            self.focus_default_monitor();
+        }
+
         // Handle commits for surfaces whose blockers cleared this cycle. This should happen before
         // layout.refresh() since this is where these surfaces handle commits.
         self.notify_blocker_cleared();
@@ -891,7 +906,7 @@ impl State {
 
         // Should be called before refresh_layout() because that one will refresh other window
         // states and then send a pending configure.
-        self.niri.refresh_window_states();
+        self.niri.refresh_window_states(&self.backend);
 
         // Needs to be called after updating the keyboard focus.
         self.niri.refresh_layout();
@@ -1058,6 +1073,8 @@ impl State {
     }
 
     pub fn move_cursor(&mut self, location: Point<f64, Logical>) {
+        let location = self.maybe_clamp_to_window_grabbing_mouse(location);
+
         let mut under = match self.niri.pointer_visibility {
             PointerVisibility::Disabled => PointContents::default(),
             _ => self.niri.contents_under(location),
@@ -1179,7 +1196,10 @@ impl State {
         drop(config);
 
         self.niri.layout.focus_output(&target);
-        self.move_cursor_to_output(&target);
+
+        // Always center: at startup, the cursor sits at the corner of the first output.
+        let geo = self.niri.global_space.output_geometry(&target).unwrap();
+        self.move_cursor(center(geo).to_f64());
     }
 
     /// Focus a specific window, taking care of a potential active output change and cursor
@@ -1188,7 +1208,6 @@ impl State {
         let active_output = self.niri.layout.active_output().cloned();
 
         self.niri.layout.activate_window(window);
-        self.update_keyboard_focus();
 
         let new_active = self.niri.layout.active_output().cloned();
         if new_active != active_output {
@@ -1205,6 +1224,12 @@ impl State {
 
     pub fn confirm_mru(&mut self) {
         if let Some(window) = self.niri.close_mru(MruCloseRequest::Confirm) {
+            // focus_window() will warp the cursor to the window only when the keyboard focus is on
+            // the layout. However, right now the keyboard focus is still on the MRU (that we had
+            // just closed) since it's only updated at the end of the event loop cycle. Force-update
+            // the keyboard focus here to make cursor warping work.
+            self.update_keyboard_focus();
+
             self.focus_window(&window);
         }
     }
@@ -1317,7 +1342,12 @@ impl State {
         true
     }
 
+    /// Moves the cursor to the center of the output, unless it's already on that output.
     pub fn move_cursor_to_output(&mut self, output: &Output) {
+        if self.niri.output_under_cursor().as_ref() == Some(output) {
+            return;
+        }
+
         let geo = self.niri.global_space.output_geometry(output).unwrap();
         self.move_cursor(center(geo).to_f64());
     }
@@ -1815,6 +1845,14 @@ impl State {
                 config.input.keyboard.repeat_rate.into(),
                 config.input.keyboard.repeat_delay.into(),
             );
+
+            if config.input.keyboard.repeat_rate != old_config.input.keyboard.repeat_rate {
+                // Stop ongoing key repeat if any. The user may have disabled key repeat.
+                if let Some(token) = self.niri.bind_repeat_timer.take() {
+                    self.niri.event_loop.remove(token);
+                }
+                self.niri.key_repeat.stop();
+            }
         }
 
         if config.input.touchpad != old_config.input.touchpad
@@ -2563,10 +2601,14 @@ impl State {
             }
             Login1ToNiri::SleepInhibitor(fd) => {
                 if let Some(tty) = self.backend.tty_checked() {
-                    tty.set_sleep_inhibitor(&mut self.niri, fd);
+                    tty.set_sleep_inhibitor(fd);
                 }
             }
             Login1ToNiri::PrepareForSleep(start) => {
+                if start {
+                    // Closing the lid can suspend the system without a VT switch.
+                    self.release_inputs_on_pause();
+                }
                 trace!(
                     "login1 {}",
                     if start { "going to sleep" } else { "woke up" }
@@ -2805,6 +2847,10 @@ impl Niri {
             modifier_state.num_lock = true;
             keyboard.set_modifier_state(modifier_state);
         }
+
+        keyboard.set_compositor_side_repeat(true);
+        let key_repeat = KeyRepeat::new(event_loop.clone());
+
         seat.add_pointer();
 
         let cursor_shape_manager_state = CursorShapeManagerState::new::<State>(&display_handle);
@@ -2838,12 +2884,32 @@ impl Niri {
         #[cfg(feature = "dbus")]
         let a11y = A11y::new(event_loop.clone());
 
+        // This timer's purpose is not only to send frame callbacks to invisible surfaces,
+        // but also to generally wake up the event loop periodically. Which is a bit unfortunate
+        // from the power usage standpoint. Currently, at least these things rely on it:
+        //
+        // - Clear expired wlr-screencopy casts (they have a deadline but don't set their own
+        //   timer).
+        // - Refresh the FDO ScreenSaver inhibit value (it doesn't wake up the event loop when
+        //   changing it).
+        // - Advance layout animations and clean up workspaces even when outputs are not redrawing
+        //   (e.g. during power-off-monitors).
+        // - Mark invisible windows as invisible (updating the primary scanout output happens after
+        //   refresh_window_states() so it only catches up next event loop iteration).
+        //
+        // Some of these would be fairly easy to fix, but the advance animations one sounds harder.
+        // And there isn't really a benefit to fixing these one by one instead of all at once (and
+        // completely stopping this timer).
+        //
+        // FIXME: fix all of these and keep this timer stopped in most cases.
         event_loop
             .insert_source(
                 Timer::from_duration(Duration::from_secs(1)),
                 |_, _, state| {
-                    state.niri.send_frame_callbacks_on_fallback_timer();
-                    TimeoutAction::ToDuration(Duration::from_secs(1))
+                    let throttle_fps = state.niri.send_throttle_frame_callbacks();
+                    // Keep this timer running at least once a second.
+                    let secs = 1. / f64::max(throttle_fps, 1.);
+                    TimeoutAction::ToDuration(Duration::from_secs_f64(secs))
                 },
             )
             .unwrap();
@@ -2891,6 +2957,7 @@ impl Niri {
                 |_, _, state| {
                     let _span = tracy_client::span!("startup timeout");
                     state.niri.is_at_startup = false;
+                    state.niri.startup_focus_pending = false;
                     state.niri.recompute_window_rules();
                     state.niri.recompute_layer_rules();
                     TimeoutAction::Drop
@@ -2912,6 +2979,7 @@ impl Niri {
             is_session_instance,
             start_time: Instant::now(),
             is_at_startup: true,
+            startup_focus_pending: false,
             clock: animation_clock,
 
             layout,
@@ -2981,6 +3049,7 @@ impl Niri {
             pending_tablet_release_binds: HashMap::new(),
             bind_cooldown_timers: HashMap::new(),
             bind_repeat_timer: Option::default(),
+            key_repeat,
             presentation_state,
             security_context_state,
             gamma_control_manager_state,
@@ -3095,8 +3164,6 @@ impl Niri {
 
     #[cfg(feature = "dbus")]
     pub fn inhibit_power_key(&mut self) -> anyhow::Result<()> {
-        use smithay::reexports::rustix::io::{fcntl_setfd, FdFlags};
-
         let conn = zbus::blocking::Connection::system()?;
 
         let message = conn.call_method(
@@ -3110,7 +3177,7 @@ impl Niri {
         let fd: zbus::zvariant::OwnedFd = message.body().deserialize()?;
 
         // Don't leak the fd to child processes.
-        if let Err(err) = fcntl_setfd(&fd, FdFlags::CLOEXEC) {
+        if let Err(err) = spawning::set_cloexec(&fd) {
             warn!("error setting CLOEXEC on inhibit fd: {err:?}");
         };
 
@@ -3312,6 +3379,7 @@ impl Niri {
             last_drm_sequence: None,
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
+            last_drag_overlap: false,
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
             lock_render_state,
@@ -4193,6 +4261,25 @@ impl Niri {
         state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
     }
 
+    pub(crate) fn queue_redraw_for_drag(&mut self, root: &WlSurface) {
+        let dragged = self
+            .layout
+            .interactive_moving_window_id()
+            .and_then(Window::toplevel);
+        if !dragged.is_some_and(|window| window.wl_surface() == root) {
+            return;
+        }
+
+        // The commit can already have changed the geometry used for overlap.
+        for (output, state) in &mut self.output_state {
+            if state.last_drag_overlap
+                || self.layout.interactive_move_is_moving_above_output(output)
+            {
+                state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+            }
+        }
+    }
+
     pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
         let _span = tracy_client::span!("Niri::redraw_queued_outputs");
 
@@ -4571,6 +4658,8 @@ impl Niri {
 
         self.idle_inhibiting_surfaces.retain(|s| s.is_alive());
 
+        // The FDO ScreenSaver doesn't currently wake up the event loop when changing its atomic
+        // value, so this relies on the frame callback 1 second timer waking up regularly.
         let is_inhibited = self.is_fdo_idle_inhibited.load(Ordering::SeqCst)
             || self.idle_inhibiting_surfaces.iter().any(|surface| {
                 with_states(surface, |states| {
@@ -4580,12 +4669,26 @@ impl Niri {
         self.idle_notifier_state.set_is_inhibited(is_inhibited);
     }
 
-    pub fn refresh_window_states(&mut self) {
+    pub fn refresh_window_states(&mut self, backend: &Backend) {
         let _span = tracy_client::span!("Niri::refresh_window_states");
+
+        let monitors_active = self.monitors_active && backend.is_active();
+        let all_invisible = !monitors_active || self.output_state.is_empty();
 
         let config = self.config.borrow();
         self.layout.with_windows_mut(|mapped, _output| {
             mapped.update_tiled_state(config.prefer_no_csd);
+
+            // We already mark windows as visible elsewhere.
+            //
+            // The check here is to mark windows as invisible and catch various edge cases such as
+            // inactive monitors, newly mapped windows, screencast stop, etc.
+            if mapped.is_marked_visible()
+                && !mapped.is_window_cast_target()
+                && (all_invisible || !mapped.has_scanout_output())
+            {
+                mapped.mark_invisible(&self.event_loop);
+            }
         });
         drop(config);
     }
@@ -4616,9 +4719,9 @@ impl Niri {
 
         for win in windows {
             self.layout.update_window(&win, None);
-            win.toplevel()
-                .expect("no X11 support")
-                .send_pending_configure();
+            let toplevel = win.toplevel().expect("no X11 support");
+            toplevel.send_pending_configure();
+            self.queue_redraw_for_drag(toplevel.wl_surface());
         }
         for output in outputs {
             self.queue_redraw(&output);
@@ -5234,10 +5337,13 @@ impl Niri {
         // Freeze the clock at the target time.
         self.clock.set_unadjusted(target_presentation_time);
 
+        // Update render elements unconditionally as they may be used to draw screencasts later.
         self.update_render_elements(Some(output));
 
+        let monitors_active = self.monitors_active && backend.is_active();
+
         let mut res = RenderResult::Skipped;
-        if self.monitors_active {
+        if monitors_active {
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=
@@ -5262,10 +5368,24 @@ impl Niri {
 
             // Render.
             res = backend.render(self, output, target_presentation_time);
+        } else {
+            // Keep estimated VBlank timer from queueing unnecessary redraws during animations.
+            let state = self.output_state.get_mut(output).unwrap();
+            state.unfinished_animations_remain = false;
+        }
+
+        // If we didn't submit, queue the estimated timer to fire at the predicted time.
+        // It will send frame callbacks if any surfaces wanted them.
+        if res != RenderResult::Submitted {
+            self.queue_estimated_vblank_timer(output.clone(), target_presentation_time);
         }
 
         let is_locked = self.is_locked();
         let state = self.output_state.get_mut(output).unwrap();
+
+        if res != RenderResult::Skipped {
+            state.last_drag_overlap = self.layout.interactive_move_is_moving_above_output(output);
+        }
 
         if res == RenderResult::Skipped {
             // Update the redraw state on failed render.
@@ -5279,9 +5399,13 @@ impl Niri {
             };
         }
 
-        // Update the lock render state on successful render, or if monitors are inactive. When
-        // monitors are inactive on a TTY, they have no framebuffer attached, so no sensitive data
-        // from a last render will be visible.
+        // Update the lock render state on successful render, or if monitors are inactive.
+        //
+        // When monitors are inactive on a TTY, they have no framebuffer attached,
+        // so no sensitive data from a last render will be visible.
+        //
+        // When the TTY is inactive, we don't know what the framebuffer state is. It might very well
+        // remain drawing the old frame, meaning we can't signal the lock yet.
         if res != RenderResult::Skipped || !self.monitors_active {
             state.lock_render_state = if is_locked {
                 LockRenderState::Locked
@@ -5291,12 +5415,9 @@ impl Niri {
         }
 
         // If we're in process of locking the session, check if the requirements were met.
-        match mem::take(&mut self.lock_state) {
-            LockState::Locking(confirmation) => {
-                if state.lock_render_state == LockRenderState::Unlocked {
-                    // We needed to render a locked frame on this output but failed.
-                    self.unlock();
-                } else {
+        if state.lock_render_state == LockRenderState::Locked {
+            match mem::take(&mut self.lock_state) {
+                LockState::Locking(confirmation) => {
                     // Check if all outputs are now locked.
                     let all_locked = self
                         .output_state
@@ -5313,8 +5434,8 @@ impl Niri {
                         self.lock_state = LockState::Locking(confirmation);
                     }
                 }
+                lock_state => self.lock_state = lock_state,
             }
-            lock_state => self.lock_state = lock_state,
         }
 
         self.refresh_on_demand_vrr(backend, output);
@@ -5330,7 +5451,7 @@ impl Niri {
         //
         // However, this should probably be restricted to sending frame callbacks to more surfaces,
         // to err on the safe side.
-        self.send_frame_callbacks(output);
+        self.send_frame_callbacks(output, monitors_active);
         backend.with_primary_renderer(|renderer| {
             #[cfg(feature = "xdp-gnome-screencast")]
             {
@@ -5349,6 +5470,89 @@ impl Niri {
             self.render_windows_for_image_copy_capture(renderer, output, target_presentation_time);
             self.render_for_image_copy_cursor_capture(renderer, output, target_presentation_time);
         });
+    }
+
+    fn queue_estimated_vblank_timer(&mut self, output: Output, target_presentation_time: Duration) {
+        let output_state = self.output_state.get_mut(&output).unwrap();
+        match mem::take(&mut output_state.redraw_state) {
+            RedrawState::Idle => unreachable!(),
+            RedrawState::Queued => (),
+            RedrawState::WaitingForVBlank { .. } => unreachable!(),
+            RedrawState::WaitingForEstimatedVBlank(token)
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
+                output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
+                return;
+            }
+        }
+
+        let now = get_monotonic_time();
+        let mut duration = target_presentation_time.saturating_sub(now);
+
+        // No use setting a zero timer, since we'll send frame callbacks anyway right after the call
+        // to render(). This can happen for example with unknown presentation time from DRM.
+        if duration.is_zero() {
+            duration += output_state
+                .frame_clock
+                .refresh_interval()
+                // Unknown refresh interval, i.e. winit backend. Would be good to estimate it
+                // somehow but it's not that important for this code path.
+                .unwrap_or(Duration::from_micros(16_667));
+        }
+
+        trace!("queueing estimated vblank timer to fire in {duration:?}");
+
+        let timer = Timer::from_duration(duration);
+        let token = self
+            .event_loop
+            .insert_source(timer, move |_, _, data| {
+                data.niri
+                    .on_estimated_vblank_timer(&data.backend, output.clone());
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);
+    }
+
+    fn on_estimated_vblank_timer(&mut self, backend: &Backend, output: Output) {
+        let span = tracy_client::span!("Niri::on_estimated_vblank_timer");
+
+        let name = output.name();
+        span.emit_text(&name);
+
+        let Some(output_state) = self.output_state.get_mut(&output) else {
+            error!("missing output state for {name}");
+            return;
+        };
+
+        // We waited for the timer, now we can send frame callbacks again.
+        output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+
+        match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
+            RedrawState::WaitingForEstimatedVBlank(_) => (),
+            // The timer fired just in front of a redraw.
+            RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
+                output_state.redraw_state = RedrawState::Queued;
+                return;
+            }
+            // Unexpected states, but let's not crash the compositor.
+            // https://github.com/niri-wm/niri/issues/4781
+            state @ (RedrawState::Idle
+            | RedrawState::Queued
+            | RedrawState::WaitingForVBlank { .. }) => {
+                error!(
+                    "unexpected redraw state for output {name} \
+                    (should be WaitingForEstimatedVBlank or WaitingForEstimatedVBlankAndQueued): \
+                    {state:?}"
+                );
+            }
+        }
+
+        if output_state.unfinished_animations_remain {
+            self.queue_redraw(&output);
+        } else {
+            let monitors_active = self.monitors_active && backend.is_active();
+            self.send_frame_callbacks(&output, monitors_active);
+        }
     }
 
     pub fn refresh_on_demand_vrr(&mut self, backend: &mut Backend, output: &Output) {
@@ -5398,16 +5602,13 @@ impl Niri {
     }
 
     pub fn update_primary_scanout_output(
-        &self,
+        &mut self,
         output: &Output,
         render_element_states: &RenderElementStates,
     ) {
         // FIXME: potentially tweak the compare function. The default one currently always prefers a
         // higher refresh-rate output, which is not always desirable (i.e. with a very small
         // overlap).
-        //
-        // While we only have cursors and DnD icons crossing output boundaries though, it doesn't
-        // matter all that much.
         if let CursorImageStatus::Surface(surface) = &self.cursor_manager.cursor_image() {
             with_surface_tree_downward(
                 surface,
@@ -5446,16 +5647,24 @@ impl Niri {
             );
         }
 
-        // We're only updating the current output's windows and layer surfaces. This should be fine
-        // as in niri they can only be rendered on a single output at a time.
-        //
-        // The reason to do this at all is that it keeps track of whether the surface is visible or
-        // not in a unified way with the pointer surfaces, which makes the logic elsewhere simpler.
+        let moving = self.layout.interactive_moving_window_id().cloned();
+        let moving_outputs: Vec<_> = if moving.is_some() {
+            self.global_space
+                .outputs()
+                .filter(|output| self.layout.interactive_move_visible_on_output(output))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        for mapped in self.layout.windows_for_output(output) {
+        let mut retry_moving_scanout = false;
+
+        for mapped in self.layout.windows_for_output_mut(output) {
+            let is_moving = moving.as_ref() == Some(&mapped.window);
             let win = &mapped.window;
             let offscreen_data = mapped.offscreen_data();
-            let offscreen_data = offscreen_data.as_ref();
+            let mut found_visible = false;
 
             win.with_surfaces(|surface, states| {
                 let primary_scanout_output = states
@@ -5465,7 +5674,7 @@ impl Niri {
 
                 let mut id = Id::from_wayland_resource(surface);
 
-                if let Some(data) = offscreen_data {
+                if let Some(data) = &*offscreen_data {
                     // We have offscreen data; it's likely that all surfaces are on it.
                     if data.states.element_was_presented(id.clone()) {
                         // If the surface was presented to the offscreen, use the offscreen's id.
@@ -5491,14 +5700,63 @@ impl Niri {
                     // enough to fix (need an extra check).
                 }
 
+                let presented = render_element_states.element_was_presented(id.clone());
+                if !is_moving && !presented {
+                    *primary_scanout_output = PrimaryScanoutOutput::default();
+                    return;
+                }
+
+                if is_moving {
+                    if let Some(previous) = primary_scanout_output.current_output() {
+                        if !moving_outputs.contains(&previous) {
+                            *primary_scanout_output = PrimaryScanoutOutput::default();
+                        } else if &previous == output && !presented {
+                            // Another output may already have drawn while this one was primary.
+                            retry_moving_scanout = true;
+                        }
+                    }
+                }
+
+                found_visible |= presented;
                 primary_scanout_output.update_from_render_element_states(
                     id,
                     output,
                     None,
                     render_element_states,
-                    |_, _, output, _| output,
+                    |current, current_state, next, next_state| {
+                        if is_moving {
+                            default_primary_scanout_output_compare(
+                                current,
+                                current_state,
+                                next,
+                                next_state,
+                            )
+                        } else {
+                            next
+                        }
+                    },
                 );
             });
+
+            drop(offscreen_data);
+
+            if found_visible {
+                // This runs after refresh_layout(), so the pending configures have already been
+                // sent, so we need to send our own.
+                if mapped.mark_visible(&self.event_loop) {
+                    mapped.toplevel().send_pending_configure();
+                }
+            }
+            // We mark windows invisible in refresh_window_states(). For a window that just moved to
+            // a different monitor, that check had already passed, and will only run on the next
+            // event loop iteration. But that's not a big deal; the frame callback timer runs every
+            // second anyway.
+        }
+
+        if retry_moving_scanout {
+            for other in moving_outputs.iter().filter(|other| *other != output) {
+                self.queue_redraw(other);
+            }
         }
 
         let xray = &self.output_state[output].xray;
@@ -5609,10 +5867,8 @@ impl Niri {
     ) {
         let _span = tracy_client::span!("Niri::send_dmabuf_feedbacks");
 
-        // We can unconditionally send the current output's feedback to regular and layer-shell
-        // surfaces, as they can only be displayed on a single output at a time. Even if a surface
-        // is currently invisible, this is the DMABUF feedback that it should know about.
-        for mapped in self.layout.windows_for_output(output) {
+        // Send one set of DMA-BUF feedback even when a dragged window spans outputs.
+        for mapped in self.layout.windows_owned_by_output(output) {
             mapped.window.send_dmabuf_feedback(
                 output,
                 |_, _| Some(output.clone()),
@@ -5710,11 +5966,7 @@ impl Niri {
         }
     }
 
-    pub fn send_frame_callbacks(&mut self, output: &Output) {
-        if !self.monitors_active {
-            return;
-        }
-
+    pub fn send_frame_callbacks(&mut self, output: &Output, monitors_active: bool) {
         let _span = tracy_client::span!("Niri::send_frame_callbacks");
 
         let state = self.output_state.get(output).unwrap();
@@ -5773,81 +6025,109 @@ impl Niri {
         };
 
         let frame_callback_time = get_monotonic_time();
+        let drag_on_other_output = self
+            .layout
+            .interactive_move_owner()
+            .filter(|owner| *owner != output)
+            .and_then(|_| self.layout.interactive_moving_window_id())
+            .cloned();
 
         for mapped in self.layout.windows_for_output_mut(output) {
             if mapped.is_window_cast_target() {
+                // The owner also renders the window cast.
+                if drag_on_other_output.as_ref() == Some(&mapped.window) {
+                    continue;
+                }
                 ignore_primary_output.set(true);
+            } else if !monitors_active {
+                // Don't normally send frame callbacks to windows when monitors are powered off.
+                continue;
             }
 
-            mapped.send_frame(
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                should_send,
-            );
+            mapped.send_frame(output, frame_callback_time, None, should_send);
 
             ignore_primary_output.set(false);
         }
 
+        // Everything else is never force-redrawn.
+        if !monitors_active {
+            return;
+        }
+
         for surface in layer_map_for_output(output).layers() {
-            surface.send_frame(
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                should_send,
-            );
+            surface.send_frame(output, frame_callback_time, None, should_send);
         }
 
         if let Some(surface) = &self.output_state[output].lock_surface {
             let surface = surface.wl_surface();
 
-            send_frames_surface_tree(
-                surface,
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                should_send,
-            );
+            send_frames_surface_tree(surface, output, frame_callback_time, None, should_send);
 
             for (popup, _) in PopupManager::popups_for_surface(surface) {
                 let surface = popup.wl_surface();
-                send_frames_surface_tree(
-                    surface,
-                    output,
-                    frame_callback_time,
-                    FRAME_CALLBACK_THROTTLE,
-                    should_send,
-                );
+                send_frames_surface_tree(surface, output, frame_callback_time, None, should_send);
             }
         }
 
         if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
-            send_frames_surface_tree(
-                surface,
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                should_send,
-            );
+            send_frames_surface_tree(surface, output, frame_callback_time, None, should_send);
         }
 
         if let CursorImageStatus::Surface(surface) = self.cursor_manager.cursor_image() {
-            send_frames_surface_tree(
-                surface,
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                should_send,
-            );
+            send_frames_surface_tree(surface, output, frame_callback_time, None, should_send);
         }
     }
 
-    pub fn send_frame_callbacks_on_fallback_timer(&mut self) {
-        if !self.monitors_active || self.output_state.is_empty() {
-            return;
-        }
+    pub fn send_throttle_frame_callbacks(&mut self) -> f64 {
+        let _span = tracy_client::span!("Niri::send_throttle_frame_callbacks");
 
-        let _span = tracy_client::span!("Niri::send_frame_callbacks_on_fallback_timer");
+        // Make up a bogus output; we don't care about it here anyway, just the throttling timer.
+        let output = LazyCell::new(|| {
+            Output::new(
+                String::new(),
+                PhysicalProperties {
+                    size: Size::from((0, 0)),
+                    subpixel: Subpixel::Unknown,
+                    make: String::new(),
+                    model: String::new(),
+                    serial_number: String::new(),
+                },
+            )
+        });
+
+        let frame_callback_time = get_monotonic_time();
+
+        // Find the highest throttle FPS requested by any throttled window.
+        //
+        // This does mean that an unlucky combination of values can result in one of the windows
+        // getting throttled up to 2× slower, but that's not a big deal.
+        let mut throttle_fps = 0.;
+
+        self.layout.with_windows_mut(|mapped, _| {
+            // Don't check if the window is actually invisible for simplicity, also so that the
+            // window doesn't drop to 1 FPS every time it's made visible and then invisible again,
+            // due to waiting for the slowed-down throttle timer.
+            let fps = mapped.rules().offscreen_fps;
+            if fps > 0. {
+                throttle_fps = f64::max(throttle_fps, fps);
+
+                let secs = 1. / f64::max(fps, 0.001);
+                // Subtract 1 ms to reduce the chance of timer aliasing.
+                let secs = secs - 0.001;
+                mapped.send_frame(
+                    &output,
+                    frame_callback_time,
+                    Some(Duration::from_secs_f64(secs)),
+                    |_, _| None,
+                );
+            }
+        });
+
+        throttle_fps
+    }
+
+    pub fn force_send_frame_callbacks(&mut self) {
+        let _span = tracy_client::span!("Niri::force_send_frame_callbacks");
 
         // Make up a bogus output; we don't care about it here anyway, just the throttling timer.
         let output = Output::new(
@@ -5860,72 +6140,17 @@ impl Niri {
                 serial_number: String::new(),
             },
         );
-        let output = &output;
 
         let frame_callback_time = get_monotonic_time();
 
         self.layout.with_windows_mut(|mapped, _| {
             mapped.send_frame(
-                output,
+                &output,
                 frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
+                Some(Duration::ZERO),
                 |_, _| None,
             );
         });
-
-        for (output, state) in self.output_state.iter() {
-            for surface in layer_map_for_output(output).layers() {
-                surface.send_frame(
-                    output,
-                    frame_callback_time,
-                    FRAME_CALLBACK_THROTTLE,
-                    |_, _| None,
-                );
-            }
-
-            if let Some(surface) = &state.lock_surface {
-                let surface = surface.wl_surface();
-
-                send_frames_surface_tree(
-                    surface,
-                    output,
-                    frame_callback_time,
-                    FRAME_CALLBACK_THROTTLE,
-                    |_, _| None,
-                );
-
-                for (popup, _) in PopupManager::popups_for_surface(surface) {
-                    let surface = popup.wl_surface();
-                    send_frames_surface_tree(
-                        surface,
-                        output,
-                        frame_callback_time,
-                        FRAME_CALLBACK_THROTTLE,
-                        |_, _| None,
-                    );
-                }
-            }
-        }
-
-        if let Some(surface) = &self.dnd_icon.as_ref().map(|icon| &icon.surface) {
-            send_frames_surface_tree(
-                surface,
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                |_, _| None,
-            );
-        }
-
-        if let CursorImageStatus::Surface(surface) = self.cursor_manager.cursor_image() {
-            send_frames_surface_tree(
-                surface,
-                output,
-                frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                |_, _| None,
-            );
-        }
     }
 
     pub fn take_presentation_feedbacks(
@@ -6673,6 +6898,15 @@ impl Niri {
             }
 
             mapped.set_is_window_cast_target(value);
+
+            if value && mapped.mark_visible(&self.event_loop) {
+                // This runs after refresh_layout(), so the pending configures have already been
+                // sent, so we need to send our own.
+                //
+                // FIXME: if this causes window rule recomputation which then changes the tiled
+                // state, the window will get two configures in a row instead of one. Oh well.
+                mapped.send_pending_configure();
+            }
         });
     }
 
@@ -6806,7 +7040,6 @@ impl Niri {
             Transform::Normal,
             Fourcc::Abgr8888,
             elements,
-            Color32F::TRANSPARENT,
         )?;
 
         self.save_screenshot(size, pixels, write_to_disk, path)
@@ -6817,7 +7050,7 @@ impl Niri {
         &self,
         mut ctx: RenderCtx<R>,
         output: &Output,
-        mapped: Option<&Mapped>,
+        mapped: &Mapped,
         push: &mut dyn FnMut(OutputRenderElements<R>),
     ) {
         let layer_map = layer_map_for_output(output);
@@ -6831,16 +7064,10 @@ impl Niri {
             &mut |elem| push(elem.into()),
         );
 
-        let ws = mapped
-            .and_then(|mapped| {
-                self.layout.workspaces().find_map(|(_, _, ws)| {
-                    if ws.windows().any(|w| w.id() == mapped.id()) {
-                        Some(ws)
-                    } else {
-                        None
-                    }
-                })
-            })
+        let ws = self
+            .layout
+            .workspaces()
+            .find_map(|(_, _, ws)| ws.windows().any(|w| w.id() == mapped.id()).then_some(ws))
             .or_else(|| {
                 self.layout
                     .monitors()
@@ -6851,6 +7078,16 @@ impl Niri {
         if let Some(ws) = ws {
             push(ws.render_background().into());
         }
+
+        self.render_layer_normal(
+            ctx.r(),
+            None,
+            &layer_map,
+            Layer::Background,
+            XrayPos::default(),
+            true,
+            &mut |elem| push(elem.into()),
+        );
 
         let state = self.output_state.get(output).unwrap();
         let backdrop = SolidColorRenderElement::from_buffer(
@@ -6872,6 +7109,20 @@ impl Niri {
         path: Option<String>,
         options: Option<WindowScreenshotRule>,
     ) -> anyhow::Result<()> {
+        let (size, pixels) =
+            self.render_window_screenshot(renderer, output, mapped, show_pointer, options)?;
+        self.save_screenshot(size, pixels, write_to_disk, path)
+            .context("error saving screenshot")
+    }
+
+    pub(crate) fn render_window_screenshot(
+        &self,
+        renderer: &mut GlesRenderer,
+        output: &Output,
+        mapped: &Mapped,
+        show_pointer: bool,
+        options: Option<WindowScreenshotRule>,
+    ) -> anyhow::Result<(Size<i32, Physical>, Vec<u8>)> {
         let target = RenderTarget::ScreenCapture;
         if target.should_hide(mapped.rules().block_out_from) {
             // We won't have any elements to render. Saving a fully transparent picture is odd.
@@ -6880,6 +7131,12 @@ impl Niri {
 
         let _span = tracy_client::span!("Niri::screenshot_window");
 
+        // An interactive move may still refer to an output that was unplugged.
+        ensure!(
+            self.output_exists(output),
+            "cannot capture a window on a disconnected output"
+        );
+
         let mut resolved = self.config.borrow().screenshot.clone();
         resolved.merge_with(&mapped.rules().screenshot);
         if let Some(opts) = options {
@@ -6887,15 +7144,14 @@ impl Niri {
         }
 
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let alpha =
-            if mapped.sizing_mode().is_fullscreen() || mapped.is_ignoring_opacity_window_rule() {
-                1.
-            } else {
-                mapped.rules().opacity.unwrap_or(1.).clamp(0., 1.)
-            };
+        let tile = self
+            .layout
+            .find_tile_for_window(&mapped.window)
+            .context("cannot locate the window in the layout")?;
+        let alpha = tile.effective_window_alpha();
 
         // Pointer elements (top-most).
-        let mut pointer_elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
+        let mut pointer_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
         if show_pointer {
             if let Some((_, win_pos)) = self.pointer_pos_for_window_cast(mapped) {
                 // Pointer elements are at output-local physical coords.
@@ -6913,36 +7169,49 @@ impl Niri {
             target,
             xray: None,
         };
-        let mut window_elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
-        mapped.render(
-            ctx.r(),
-            mapped.window.geometry().loc.to_f64(),
-            scale,
-            alpha,
-            XrayPos::default(),
-            &mut |elem| window_elements.push(elem.into()),
-        );
-
         let win_geo = mapped.window.geometry();
         let win_size = win_geo.size.to_f64();
         let win_loc = win_geo.loc.to_f64();
         let win_geo_phys = Rectangle::new(win_loc, win_size).to_physical_precise_round(scale);
 
-        let mut shadow_elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
-        if resolved.include_shadows {
-            if let Some(tile) = self.layout.find_tile_for_window(&mapped.window) {
-                let shadow_loc = match tile.visual_border_width() {
-                    Some(width) => win_loc - Point::from((width, width)),
-                    None => win_loc,
-                };
-                let draw_behind_window = match resolved.window_background {
-                    ScreenshotBackground::Transparent => false,
-                    ScreenshotBackground::Color(_) | ScreenshotBackground::Desktop => true,
-                };
-                tile.render_shadow(ctx.renderer, shadow_loc, draw_behind_window, &mut |elem| {
-                    shadow_elements.push(elem.into());
-                });
+        let mut window_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
+        mapped.render_popups(
+            ctx.r(),
+            win_loc,
+            scale,
+            alpha,
+            XrayPos::default(),
+            &mut |elem| window_elements.push(elem.into()),
+        );
+        mapped.render_normal(ctx.r(), win_loc, scale, alpha, &mut |elem| {
+            if resolved.include_shadows {
+                window_elements.push(elem.into());
+            } else if let Some(elem) = CropRenderElement::from_element(elem, scale, win_geo_phys) {
+                window_elements.push(elem.into());
             }
+        });
+
+        let mut shadow_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
+        if resolved.include_shadows {
+            let shadow_loc = match tile.visual_border_width() {
+                Some(width) => win_loc - Point::from((width, width)),
+                None => win_loc,
+            };
+            let draw_behind_window = match resolved.window_background {
+                ScreenshotBackground::Transparent => false,
+                ScreenshotBackground::Color(color) => color.a > 0.,
+                ScreenshotBackground::Desktop => true,
+            };
+            let is_active = self.layout.window_has_active_decorations(&mapped.window);
+            tile.render_shadow(
+                ctx.renderer,
+                shadow_loc,
+                is_active,
+                draw_behind_window,
+                &mut |elem| {
+                    shadow_elements.push(elem.into());
+                },
+            );
         }
 
         let base_geo =
@@ -6954,30 +7223,65 @@ impl Niri {
         let pad_t = (pad.top.max(0.0) * scale.y).round() as i32;
         let pad_b = (pad.bottom.max(0.0) * scale.y).round() as i32;
 
-        let canvas_size: Size<i32, Physical> = Size::new(
-            base_geo.size.w + pad_l + pad_r,
-            base_geo.size.h + pad_t + pad_b,
+        let padded = |size: i32, before, after| {
+            size.checked_add(before)
+                .and_then(|n| n.checked_add(after))
+                .context("screenshot dimensions overflow")
+        };
+        let canvas_size = Size::new(
+            padded(base_geo.size.w, pad_l, pad_r)?,
+            padded(base_geo.size.h, pad_t, pad_b)?,
         );
-        let canvas_loc: Point<i32, Physical> =
-            Point::new(base_geo.loc.x - pad_l, base_geo.loc.y - pad_t);
-
-        // Framebuffer clear color: eliminates 1px seam and avoids an extra background element.
-        let clear_color = match resolved.padding_background {
-            ScreenshotBackground::Color(col) => Color32F::new(col.r, col.g, col.b, col.a),
-            ScreenshotBackground::Transparent | ScreenshotBackground::Desktop => {
-                Color32F::TRANSPARENT
-            }
+        // Bound the RGBA readback before allocating the offscreen texture.
+        let area = i64::from(canvas_size.w) * i64::from(canvas_size.h);
+        ensure!(
+            area <= 64 * 1024 * 1024,
+            "window screenshot exceeds 64 megapixels"
+        );
+        let canvas_loc = Point::new(
+            base_geo
+                .loc
+                .x
+                .checked_sub(pad_l)
+                .context("screenshot x offset overflow")?,
+            base_geo
+                .loc
+                .y
+                .checked_sub(pad_t)
+                .context("screenshot y offset overflow")?,
+        );
+        let canvas = Rectangle::new(canvas_loc, canvas_size);
+        let padding = if resolved.padding_background == ScreenshotBackground::Transparent {
+            Vec::new()
+        } else {
+            canvas.subtract_rects([win_geo_phys])
         };
 
-        let tile_pos = self
-            .layout
-            .tile_pos_for_window(output, &mapped.window)
-            .unwrap_or_default();
-        let output_win_phys = (tile_pos + win_loc).to_physical_precise_round(scale);
-        let shift = win_geo_phys.loc - output_win_phys;
+        let mut desktop = Vec::new();
+        if resolved.window_background == ScreenshotBackground::Desktop
+            || (!padding.is_empty() && resolved.padding_background == ScreenshotBackground::Desktop)
+        {
+            let pos = self
+                .layout
+                .window_pos_in_wallpaper(output, &mapped.window)
+                .context("cannot locate the window in its desktop wallpaper")?;
+            let shift = win_geo_phys.loc - pos.to_physical_precise_round(scale);
+            self.render_desktop_background(ctx.r(), output, mapped, &mut |elem| {
+                desktop.push(RelocateRenderElement::from_element(
+                    elem,
+                    shift,
+                    Relocate::Relative,
+                ));
+            });
+        }
+        let crop_desktop = |rect| {
+            desktop.iter().filter_map(move |elem| {
+                CropRenderElement::from_element(elem, scale, rect)
+                    .map(WindowScreenshotRenderElement::from)
+            })
+        };
 
-        // Window background.
-        let mut window_bg_elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
+        let mut window_bg_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
         match resolved.window_background {
             ScreenshotBackground::Transparent => {}
             ScreenshotBackground::Color(col) => {
@@ -7009,46 +7313,30 @@ impl Niri {
                     window_bg_elements.push(elem.into());
                 }
             }
-            ScreenshotBackground::Desktop => {
-                if resolved.padding_background != ScreenshotBackground::Desktop {
-                    let mut bg_elements = Vec::new();
-                    self.render_desktop_background(ctx.r(), output, Some(mapped), &mut |elem| {
-                        bg_elements.push(elem)
-                    });
-                    for elem in bg_elements {
-                        let relocated =
-                            RelocateRenderElement::from_element(elem, shift, Relocate::Relative);
-                        if let Some(cropped) =
-                            CropRenderElement::from_element(relocated, scale, win_geo_phys)
-                        {
-                            window_bg_elements.push(cropped.into());
-                        }
-                    }
-                }
-            }
+            ScreenshotBackground::Desktop => window_bg_elements.extend(crop_desktop(win_geo_phys)),
         }
 
-        // Outer padding background.
-        let mut padding_bg_elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
-        if resolved.padding_background == ScreenshotBackground::Desktop {
-            let mut bg_elements = Vec::new();
-            self.render_desktop_background(ctx.r(), output, Some(mapped), &mut |elem| {
-                bg_elements.push(elem)
-            });
-            for elem in bg_elements {
-                let relocated =
-                    RelocateRenderElement::from_element(elem, shift, Relocate::Relative);
-                padding_bg_elements.push(relocated.into());
-            }
-        }
-
-        // Stack back to front: padding background, shadow, window background, window, pointer.
-        let mut elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
-        elements.extend(pointer_elements);
+        let mut elements = pointer_elements;
         elements.extend(window_elements);
         elements.extend(window_bg_elements);
         elements.extend(shadow_elements);
-        elements.extend(padding_bg_elements);
+        for rect in padding {
+            match resolved.padding_background {
+                ScreenshotBackground::Transparent => {}
+                ScreenshotBackground::Color(col) => {
+                    let rect = rect.to_f64().to_logical(scale);
+                    let buffer = SolidColorBuffer::new(rect.size, col);
+                    let elem = SolidColorRenderElement::from_buffer(
+                        &buffer,
+                        rect.loc,
+                        1.,
+                        Kind::Unspecified,
+                    );
+                    elements.push(elem.into());
+                }
+                ScreenshotBackground::Desktop => elements.extend(crop_desktop(rect)),
+            }
+        }
 
         let elements = elements.iter().rev().map(|elem| {
             RelocateRenderElement::from_element(elem, canvas_loc.upscale(-1), Relocate::Relative)
@@ -7060,17 +7348,15 @@ impl Niri {
             Transform::Normal,
             Fourcc::Abgr8888,
             elements,
-            clear_color,
         )?;
 
-        self.save_screenshot(canvas_size, pixels, write_to_disk, path)
-            .context("error saving screenshot")
+        Ok((canvas_size, pixels))
     }
 
     pub fn save_screenshot(
         &self,
         size: Size<i32, Physical>,
-        pixels: Vec<u8>,
+        mut pixels: Vec<u8>,
         write_to_disk: bool,
         path_arg: Option<String>,
     ) -> anyhow::Result<()> {
@@ -7122,7 +7408,7 @@ impl Niri {
             let mut buf = vec![];
 
             let w = std::io::Cursor::new(&mut buf);
-            if let Err(err) = write_png_rgba8(w, size.w as u32, size.h as u32, &pixels) {
+            if let Err(err) = write_png_rgba8(w, size.w as u32, size.h as u32, &mut pixels) {
                 warn!("error encoding screenshot image: {err:?}");
                 return;
             }
@@ -7267,7 +7553,7 @@ impl Niri {
         let copy = renderer
             .map_texture(&mapping)
             .context("error mapping texture")?;
-        let pixels = copy.to_vec();
+        let mut pixels = copy.to_vec();
 
         let path = make_screenshot_path(&self.config.borrow())
             .ok()
@@ -7289,7 +7575,8 @@ impl Niri {
             };
 
             let w = std::io::BufWriter::new(file);
-            if let Err(err) = write_png_rgba8(w, geo.size.w as u32, geo.size.h as u32, &pixels) {
+            if let Err(err) = write_png_rgba8(w, geo.size.w as u32, geo.size.h as u32, &mut pixels)
+            {
                 warn!("error encoding screenshot image: {err:?}");
                 return;
             }
@@ -7301,9 +7588,12 @@ impl Niri {
     }
 
     pub fn clear_input_state(&mut self) {
-        self.suppressed_keys.clear();
+        // Auxiliary keyboards can still hold keys after the physical keyboard was released.
+        let held = self.seat.get_keyboard().unwrap().pressed_keys();
+        self.suppressed_keys.retain(|key| held.contains(key));
+        self.pending_release_binds
+            .retain(|key, _| held.contains(key));
         self.suppressed_buttons.clear();
-        self.pending_release_binds.clear();
         self.pending_mouse_release_binds.clear();
         self.pending_tablet_release_binds.clear();
 
@@ -7311,6 +7601,7 @@ impl Niri {
         if let Some(token) = self.bind_repeat_timer.take() {
             self.event_loop.remove(token);
         }
+        self.key_repeat.stop();
     }
 
     pub fn should_ignore_power_key(&self) -> bool {
@@ -7327,11 +7618,25 @@ impl Niri {
 
     pub fn lock(&mut self, confirmation: SessionLocker) {
         // Check if another client is in the process of locking.
-        if matches!(
-            self.lock_state,
-            LockState::WaitingForSurfaces { .. } | LockState::Locking(_)
-        ) {
+        if matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {
+            // If the client is dead, this will refuse a new one, but that's fine since this state
+            // can only persist for the 1 second deadline.
             info!("refusing lock as another client is currently locking");
+            return;
+        }
+
+        // We might get stuck in Locking(_) for a while when the TTY is inactive.
+        if let LockState::Locking(cur_conf) = &self.lock_state {
+            if cur_conf.ext_session_lock().is_alive() {
+                info!("refusing lock as another client is currently locking");
+                return;
+            }
+
+            // If the client had died, continue with the new lock.
+            info!("locking session (replacing existing dead lock)");
+
+            // The screens have not been blanked yet, go to Locking.
+            self.lock_state = LockState::Locking(confirmation);
             return;
         }
 
@@ -8016,16 +8321,15 @@ niri_render_elements! {
     }
 }
 
-niri_render_elements! {
-    WindowScreenshotRenderElement<R> => {
-        Layout = LayoutElementRenderElement<R>,
-        Pointer = RelocateRenderElement<PointerRenderElements<R>>,
-        Shadow = ShadowRenderElement,
-        Border = BorderRenderElement,
-        SolidColor = SolidColorRenderElement,
-        RelocatedOutput = RelocateRenderElement<OutputRenderElements<R>>,
-        CroppedRelocatedOutput = CropRenderElement<RelocateRenderElement<OutputRenderElements<R>>>,
-    }
+smithay::backend::renderer::element::render_elements! {
+    WindowScreenshotRenderElement<='a, GlesRenderer>;
+    Layout = LayoutElementRenderElement<GlesRenderer>,
+    ClippedWindow = CropRenderElement<LayoutElementRenderElement<GlesRenderer>>,
+    Pointer = RelocateRenderElement<PointerRenderElements<GlesRenderer>>,
+    Shadow = ShadowRenderElement,
+    Border = BorderRenderElement,
+    SolidColor = SolidColorRenderElement,
+    Desktop = CropRenderElement<&'a RelocateRenderElement<OutputRenderElements<GlesRenderer>>>,
 }
 
 niri_render_elements! {

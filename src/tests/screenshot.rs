@@ -1,9 +1,8 @@
-use niri_config::{Config, ScreenshotPadding};
-use smithay::backend::renderer::element::Element;
-use smithay::utils::{Point, Rectangle, Scale, Size};
+use niri_config::{Color, Config, ScreenshotBackground, ScreenshotPadding, WindowScreenshotRule};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+use smithay::utils::{Physical, Point, Size};
 
 use super::*;
-use crate::render_helpers::encompassing_geo;
 
 fn set_up_with_border(border_width: f64) -> Fixture {
     let mut config = Config::default();
@@ -15,7 +14,10 @@ fn set_up_with_border(border_width: f64) -> Fixture {
     config.layout.shadow.spread = 4.0;
     config.layout.shadow.draw_behind_window = false;
     config.layout.shadow.color = niri_config::Color::from_rgba8_unpremul(0, 0, 0, 128);
+    set_up(config)
+}
 
+fn set_up(config: Config) -> Fixture {
     let mut f = Fixture::with_config(config);
     f.niri_state().backend.headless().add_renderer().unwrap();
     f.add_output(1, (1920, 1080));
@@ -36,222 +38,628 @@ fn set_up_with_border(border_width: f64) -> Fixture {
     f
 }
 
-#[test]
-fn screenshot_bounding_box_with_padding() {
-    let _f = set_up_with_border(0.0);
-    let scale = Scale::from(1.0);
+fn capture(
+    f: &mut Fixture,
+    rule: WindowScreenshotRule,
+) -> anyhow::Result<(Size<i32, Physical>, Vec<u8>)> {
+    let output = f.niri_output(1);
+    let state = f.niri_state();
+    let mapped = state.niri.layout.windows().next().unwrap().1;
+    state
+        .backend
+        .with_primary_renderer(|renderer| {
+            state
+                .niri
+                .render_window_screenshot(renderer, &output, mapped, false, Some(rule))
+        })
+        .unwrap()
+}
 
-    let pad = ScreenshotPadding {
-        left: 12.0,
-        right: 24.0,
-        top: 18.0,
-        bottom: 30.0,
+#[test]
+fn client_shadow_is_cropped_without_cropping_the_popup() {
+    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::{
+        Anchor, Gravity,
     };
 
-    let base_geo: Rectangle<i32, smithay::utils::Physical> =
-        Rectangle::new(Point::from((10, 10)), Size::from((100, 100)));
-    let pad_l = (pad.left.max(0.0) * scale.x).round() as i32;
-    let pad_r = (pad.right.max(0.0) * scale.x).round() as i32;
-    let pad_t = (pad.top.max(0.0) * scale.y).round() as i32;
-    let pad_b = (pad.bottom.max(0.0) * scale.y).round() as i32;
+    let mut config = Config::default();
+    config.layout.shadow.on = false;
+    let mut f = Fixture::with_config(config);
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
 
-    let canvas_size: Size<i32, smithay::utils::Physical> = Size::new(
-        base_geo.size.w + pad_l + pad_r,
-        base_geo.size.h + pad_t + pad_b,
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(id);
+
+    let window = f.client(id).window(&surface);
+    let red = window
+        .spbm
+        .create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &window.qh, ());
+    window.surface.attach(Some(&red), 0, 0);
+    window.set_size(120, 124);
+    window.xdg_surface.set_window_geometry(8, 6, 100, 100);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    let no_shadows = WindowScreenshotRule {
+        include_shadows: Some(false),
+        ..Default::default()
+    };
+    let with_shadows = WindowScreenshotRule {
+        include_shadows: Some(true),
+        ..Default::default()
+    };
+    let (size, pixels) = capture(&mut f, with_shadows).unwrap();
+    assert_eq!(size, Size::from((120, 124)));
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    assert_eq!(
+        capture(&mut f, no_shadows).unwrap().0,
+        Size::from((100, 100))
     );
-    let canvas_loc: Point<i32, smithay::utils::Physical> =
-        Point::new(base_geo.loc.x - pad_l, base_geo.loc.y - pad_t);
 
-    assert_eq!(canvas_size.w, 100 + 12 + 24);
-    assert_eq!(canvas_size.h, 100 + 18 + 30);
-    assert_eq!(canvas_loc.x, 10 - 12);
-    assert_eq!(canvas_loc.y, 10 - 18);
+    let c = f.client(id);
+    let parent = c.window(&surface).xdg_surface.clone();
+    let base = c.state.xdg_wm_base.as_ref().unwrap();
+    let positioner = base.create_positioner(&c.qh, ());
+    positioner.set_size(20, 20);
+    positioner.set_anchor_rect(0, 0, 100, 100);
+    positioner.set_anchor(Anchor::TopRight);
+    positioner.set_gravity(Gravity::BottomRight);
+
+    let pop_surface = c
+        .state
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&c.qh, ());
+    let xdg = base.get_xdg_surface(&pop_surface, &c.qh, client::Popup);
+    let _popup = xdg.get_popup(Some(&parent), &positioner, &c.qh, ());
+    positioner.destroy();
+    let viewport = c
+        .state
+        .viewporter
+        .as_ref()
+        .unwrap()
+        .get_viewport(&pop_surface, &c.qh, ());
+    let green =
+        c.state
+            .spbm
+            .as_ref()
+            .unwrap()
+            .create_u32_rgba_buffer(0, u32::MAX, 0, u32::MAX, &c.qh, ());
+    pop_surface.commit();
+    f.double_roundtrip(id);
+
+    viewport.set_destination(20, 20);
+    pop_surface.attach(Some(&green), 0, 0);
+    pop_surface.commit();
+    f.double_roundtrip(id);
+
+    let (size, pixels) = capture(&mut f, no_shadows).unwrap();
+    assert_eq!(size, Size::from((120, 100)));
+    let pixel = |x: usize, y: usize| &pixels[4 * (y * 120 + x)..][..4];
+    assert_eq!(pixel(99, 50), &[255, 0, 0, 255]);
+    assert_eq!(pixel(110, 50), &[0, 0, 0, 0]);
+    assert_eq!(pixel(110, 10), &[0, 255, 0, 255]);
 }
 
 #[test]
-fn screenshot_shadow_offset_with_decorative_borders() {
-    let border_width = 6.0;
-    let mut f = set_up_with_border(border_width);
+fn padding_preserves_window_transparency() {
+    let mut f = set_up_with_border(6.);
+    let (size, pixels) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            padding: Some(ScreenshotPadding::new(18., 24., 30., 12.)),
+            padding_background: Some(ScreenshotBackground::Color(Color::from_rgba8_unpremul(
+                255, 0, 0, 128,
+            ))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
-    let window = f.niri().layout.windows().next().unwrap().1.window.clone();
+    assert_eq!(size, Size::from((136, 148)));
+    let (pixels, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(pixels.len(), 136 * 148);
+    for (i, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (i % 136, i / 136);
+        let expected = if (12..112).contains(&x) && (18..118).contains(&y) {
+            [0, 0, 0, 0]
+        } else {
+            [128, 0, 0, 128]
+        };
+        assert_eq!(*pixel, expected, "at ({x}, {y})");
+    }
+}
 
+#[test]
+fn desktop_padding_is_only_outside_the_window() {
+    let mut f = set_up_with_border(6.);
+    let (size, pixels) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            padding: Some(ScreenshotPadding::uniform(4.)),
+            padding_background: Some(ScreenshotBackground::Desktop),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(size, Size::from((108, 108)));
+    assert_eq!(pixels[3], 255);
+    assert_eq!(pixels[4 * (54 * 108 + 54) + 3], 0);
+}
+
+#[test]
+fn shadow_respects_the_content_box_and_border() {
+    let mut f = set_up_with_border(6.);
+    let rule = WindowScreenshotRule {
+        include_shadows: Some(true),
+        ..Default::default()
+    };
+    let (size, pixels) = capture(&mut f, rule).unwrap();
+    assert!(size.w > 112 && size.h > 112);
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+    let center = (size.h / 2 * size.w + size.w / 2) as usize;
+    assert_eq!(pixels[center * 4 + 3], 0);
+
+    let (filled_size, pixels) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            window_background: Some(ScreenshotBackground::Color(Color::from_rgba8_unpremul(
+                255, 255, 255, 255,
+            ))),
+            ..rule
+        },
+    )
+    .unwrap();
+    assert_eq!(filled_size, size);
+    // The default shadow offset is (0, 5). A border must not shift the window within it.
+    let x = (size.w - 100) / 2;
+    let y = (size.h - 100) / 2 - 5;
+    let red = |x, y| pixels[((y * size.w + x) * 4) as usize];
+    assert_eq!(red(x - 1, y), 0);
+    assert_eq!(red(x, y - 1), 0);
+    assert_eq!(red(x, y), 255);
+    assert_eq!(red(x + 99, y + 99), 255);
+}
+
+fn expand_red_window(f: &mut Fixture, mode: State) -> (i32, i32) {
+    let client = f.state.clients[0].id;
+    let surface = f.client(client).state.windows[0].surface.clone();
+    let window = f.client(client).window(&surface);
+    if mode == State::Fullscreen {
+        window.set_fullscreen(None);
+    } else {
+        window.set_maximized();
+    }
+    f.double_roundtrip(client);
+
+    let window = f.client(client).window(&surface);
+    let (_, configure) = window.configures_received.last().unwrap();
+    assert!(configure.states.contains(&mode));
+    let (width, height) = configure.size;
+    let buffer = window
+        .spbm
+        .create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &window.qh, ());
+    window.surface.attach(Some(&buffer), 0, 0);
+    window.set_size(width.try_into().unwrap(), height.try_into().unwrap());
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+    f.niri_complete_animations();
+    (width, height)
+}
+
+#[test]
+fn expanded_window_has_no_shadow_padding() {
+    for mode in [State::Fullscreen, State::Maximized] {
+        let mut f = set_up_with_border(6.);
+        let (width, height) = expand_red_window(&mut f, mode);
+
+        let (size, pixels) = capture(
+            &mut f,
+            WindowScreenshotRule {
+                include_shadows: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(size, Size::from((width, height)), "{mode:?}");
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [255, 0, 0, 255]),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn fullscreen_capture_respects_window_opacity() {
+    for (backdrop, ignore, expected) in [
+        ("transparent", false, 191),
+        ("#10203080", false, 191),
+        ("black", false, 255),
+        ("transparent", true, 255),
+    ] {
+        let config = Config::parse_mem(&format!(
+            r#"window-rule {{
+                fullscreen-backdrop-color "{backdrop}"
+                opacity 0.75
+            }}"#
+        ))
+        .unwrap();
+        let mut f = set_up(config);
+        expand_red_window(&mut f, State::Fullscreen);
+        if ignore {
+            f.niri()
+                .layout
+                .with_windows_mut(|w, _| w.toggle_ignore_opacity_window_rule());
+        }
+
+        let (_, pixels) = capture(&mut f, WindowScreenshotRule::default()).unwrap();
+        let pixel = &pixels[..4];
+        assert!(
+            pixel[3].abs_diff(expected) <= 1,
+            "{backdrop} ignore={ignore}: {pixel:?}, expected alpha {expected}"
+        );
+        assert_eq!(pixel, &[pixel[3], 0, 0, pixel[3]]);
+    }
+}
+
+#[test]
+fn transparent_shadow_has_no_shadow_padding() {
+    let mut config = Config::default();
+    config.layout.shadow.on = true;
+    config.layout.shadow.color = "#ff000000".parse().unwrap();
+    let mut f = set_up(config);
+    let (size, pixels) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            include_shadows: Some(true),
+            window_background: Some("#0000ff".parse().unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(size, Size::from((100, 100)));
+    assert_eq!(pixels.len(), 100 * 100 * 4);
+    assert!(pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| *px == [0, 0, 255, 255]));
+}
+
+#[test]
+fn inactive_shadow_color_changes_the_crop() {
+    let rule = WindowScreenshotRule {
+        include_shadows: Some(true),
+        ..Default::default()
+    };
+    for (active, inactive) in [
+        ("#ff0000", "#00ff00"),
+        ("#ff0000", "transparent"),
+        ("transparent", "#00ff00"),
+    ] {
+        let mut config = Config::default();
+        config.layout.shadow.on = true;
+        config.layout.shadow.softness = 0.;
+        config.layout.shadow.spread = 5.;
+        config.layout.shadow.color = active.parse().unwrap();
+        config.layout.shadow.inactive_color = Some(inactive.parse().unwrap());
+        let mut f = set_up(config);
+        f.niri_complete_animations();
+
+        f.niri_focus_output(2);
+        let (size, pixels) = capture(&mut f, rule).unwrap();
+        if inactive == "transparent" {
+            assert_eq!(size, Size::from((100, 100)));
+        } else {
+            assert_eq!(size, Size::from((110, 110)));
+            let left = 4 * (50 * 110 + 2);
+            assert_eq!(&pixels[left..left + 4], &[0, 255, 0, 255]);
+        }
+    }
+}
+
+#[test]
+fn desktop_capture_after_unplug_during_move() {
+    let mut f = set_up(Config::default());
+    f.niri_complete_animations();
+    let output = f.niri_output(1);
+    let layout = &mut f.niri().layout;
+    let window = layout.focus().unwrap().window.clone();
+    assert!(layout.interactive_move_begin(window.clone(), &output, (60., 60.).into()));
+    assert!(layout.interactive_move_update(
+        &window,
+        (400., 0.).into(),
+        output.clone(),
+        (460., 60.).into(),
+    ));
+    assert!(layout.interactive_move_is_moving());
+    f.niri().remove_output(&output);
+    let rule = WindowScreenshotRule {
+        window_background: Some(ScreenshotBackground::Desktop),
+        ..Default::default()
+    };
     let state = f.niri_state();
-    let tile = state
-        .niri
-        .layout
-        .find_tile_for_window(&window)
-        .expect("tile should be found");
+    // The capture request still holds the old output even if the window was moved.
+    let mapped = state.niri.layout.windows().next().unwrap().1;
+    let error = state
+        .backend
+        .with_primary_renderer(|renderer| {
+            state
+                .niri
+                .render_window_screenshot(renderer, &output, mapped, false, Some(rule))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot capture a window on a disconnected output"
+    );
+}
 
-    assert_eq!(tile.visual_border_width(), Some(border_width));
+#[test]
+fn wallpaper_origin_tracks_window_geometry() {
+    let mut f = set_up_with_border(6.);
+    let output = f.niri_output(1);
+    let other = f.niri_output(2);
+    let window = f.niri().layout.windows().next().unwrap().1.window.clone();
+    f.niri_complete_animations();
 
-    let win_loc = Point::from((0.0, 0.0));
-    let shadow_loc = match tile.visual_border_width() {
-        Some(width) => win_loc - Point::from((width, width)),
-        None => win_loc,
+    let layout = &mut f.niri().layout;
+    let tiled = layout
+        .active_workspace()
+        .unwrap()
+        .active_window_visual_rectangle()
+        .unwrap();
+    assert_eq!(
+        layout.window_pos_in_wallpaper(&output, &window),
+        Some(tiled.loc)
+    );
+    assert_eq!(layout.window_pos_in_wallpaper(&other, &window), None);
+
+    layout.toggle_window_floating(None);
+    f.niri_complete_animations();
+    let layout = &mut f.niri().layout;
+    let floating = layout
+        .active_workspace()
+        .unwrap()
+        .active_window_visual_rectangle()
+        .unwrap();
+    assert_eq!(
+        layout.window_pos_in_wallpaper(&output, &window),
+        Some(floating.loc)
+    );
+
+    let center = floating.loc + Point::from((50., 50.));
+    assert!(layout.interactive_move_begin(window.clone(), &output, center));
+    let cursor = Point::from((500., 400.));
+    assert!(layout.interactive_move_update(&window, cursor - center, other.clone(), cursor));
+    f.niri_complete_animations();
+    let layout = &f.niri().layout;
+    assert_eq!(layout.window_pos_in_wallpaper(&output, &window), None);
+    assert_eq!(
+        layout.window_pos_in_wallpaper(&other, &window),
+        Some(Point::from((450., 350.)))
+    );
+}
+
+#[test]
+fn hidden_workspace_has_no_wallpaper_crop() {
+    let mut f = set_up_with_border(6.);
+    f.niri().layout.switch_workspace_down(false);
+    f.niri_complete_animations();
+    let rule = WindowScreenshotRule {
+        window_background: Some(ScreenshotBackground::Desktop),
+        ..Default::default()
+    };
+    let error = capture(&mut f, rule).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot locate the window in its desktop wallpaper"
+    );
+    let (size, _) = capture(&mut f, WindowScreenshotRule::default()).unwrap();
+    assert_eq!(size, Size::from((100, 100)));
+}
+
+#[test]
+fn oversized_padding_is_rejected_before_rendering() {
+    let mut f = set_up_with_border(0.);
+    let rule = WindowScreenshotRule {
+        padding: Some(ScreenshotPadding::uniform(8192.)),
+        ..Default::default()
+    };
+    let error = capture(&mut f, rule).unwrap_err();
+    assert_eq!(error.to_string(), "window screenshot exceeds 64 megapixels");
+}
+
+#[test]
+fn saved_png_uses_straight_alpha() {
+    use std::io::Cursor;
+
+    let mut f = set_up_with_border(6.);
+    let (size, mut pixels) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            padding: Some(ScreenshotPadding::uniform(1.)),
+            padding_background: Some("#ff000080".parse().unwrap()),
+            window_background: Some("#0000ff".parse().unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut encoded = Vec::new();
+    crate::utils::write_png_rgba8(&mut encoded, size.w as u32, size.h as u32, &mut pixels).unwrap();
+    let mut reader = png::Decoder::new(Cursor::new(encoded)).read_info().unwrap();
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height), (102, 102));
+    assert_eq!(&pixels[..4], &[255, 0, 0, 128]);
+    let center = 4 * (51 * 102 + 51);
+    assert_eq!(&pixels[center..center + 4], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn zero_alpha_background_does_not_draw_shadow_under_the_window() {
+    let mut f = set_up_with_border(6.);
+    let rule = WindowScreenshotRule {
+        include_shadows: Some(true),
+        ..Default::default()
+    };
+    let (size, pixels) = capture(&mut f, rule).unwrap();
+    let (other_size, other_pixels) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            window_background: Some("#ff000000".parse().unwrap()),
+            ..rule
+        },
+    )
+    .unwrap();
+
+    assert_eq!(other_size, size);
+    assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0));
+    let center = 4 * (size.h as usize / 2 * size.w as usize + size.w as usize / 2);
+    assert_eq!(&pixels[center..center + 4], &[0, 0, 0, 0]);
+    assert_eq!(&other_pixels[center..center + 4], &[0, 0, 0, 0]);
+
+    let (filled_size, filled) = capture(
+        &mut f,
+        WindowScreenshotRule {
+            window_background: Some("#ff000080".parse().unwrap()),
+            ..rule
+        },
+    )
+    .unwrap();
+    assert_eq!(filled_size, size);
+    assert_eq!(&filled[center..center + 4], &[128, 0, 0, 192]);
+}
+
+fn paint_wallpaper(f: &mut Fixture, namespace: &str, size: (u16, u16), color: [u32; 4]) {
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+    use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor;
+
+    use super::client::LayerConfigureProps;
+
+    let id = f.add_client();
+    f.niri_focus_output(1);
+    let layer = f
+        .client(id)
+        .create_layer(None, Layer::Background, namespace);
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Top | Anchor::Left),
+        size: Some((u32::from(size.0), u32::from(size.1))),
+        exclusive_zone: Some(-1),
+        ..Default::default()
+    });
+    layer.commit();
+    f.double_roundtrip(id);
+
+    let layer = f.client(id).layer(&surface);
+    layer.attach_rgba_buffer(color);
+    layer.set_size(size.0, size.1);
+    layer.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.niri_complete_animations();
+}
+
+#[test]
+fn desktop_capture_in_overview_samples_workspace_wallpaper() {
+    let mut f = set_up_with_border(6.);
+    paint_wallpaper(
+        &mut f,
+        "test-wallpaper",
+        (80, 1080),
+        [u32::MAX, 0, 0, u32::MAX],
+    );
+
+    let rule = WindowScreenshotRule {
+        window_background: Some(ScreenshotBackground::Desktop),
+        ..Default::default()
+    };
+    let (size, normal) = capture(&mut f, rule).unwrap();
+    assert_eq!(size, Size::from((100, 100)));
+    assert_eq!(&normal[..4], &[255, 0, 0, 255]);
+    assert_ne!(&normal[396..400], &[255, 0, 0, 255]);
+
+    assert!(f.niri().layout.open_overview());
+    f.niri_complete_animations();
+    assert!(f.niri().layout.overview_zoom() < 1.);
+    let (zoomed_size, overview) = capture(&mut f, rule).unwrap();
+    assert_eq!(zoomed_size, size);
+    assert_eq!(&overview[..4], &[255, 0, 0, 255]);
+    assert_eq!(overview, normal);
+}
+
+#[test]
+fn desktop_capture_keeps_backdrop_below_workspace_background() {
+    let config = Config::parse_mem(
+        r##"
+        layout { background-color "#0000ff80"; }
+        layer-rule {
+            match namespace="^test-backdrop$"
+            place-within-backdrop true
+        }
+        "##,
+    )
+    .unwrap();
+    let mut f = set_up(config);
+    paint_wallpaper(
+        &mut f,
+        "test-backdrop",
+        (1920, 1080),
+        [u32::MAX, 0, 0, u32::MAX],
+    );
+    let half = u32::MAX / 2 + 1;
+    paint_wallpaper(&mut f, "test-wallpaper", (80, 1080), [0, half, 0, half]);
+
+    let rule = WindowScreenshotRule {
+        window_background: Some(ScreenshotBackground::Desktop),
+        ..Default::default()
+    };
+    let matches = |actual: &[u8], expected: [u8; 4]| {
+        actual[3] == expected[3]
+            && actual[..3]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+    };
+    let assert_wallpaper = |pixels: &[u8]| {
+        // Allow one LSB of blend rounding. Drawing green twice would give ~192, not 128.
+        assert!(
+            matches(&pixels[396..400], [127, 0, 128, 255]),
+            "{:?}",
+            &pixels[396..400]
+        );
+        assert!(
+            matches(&pixels[..4], [63, 128, 64, 255]),
+            "{:?}",
+            &pixels[..4]
+        );
     };
 
-    // Shadow location must be inset by (-border_width, -border_width) to align with outer border box.
-    assert_eq!(shadow_loc, Point::from((-6.0, -6.0)));
+    let (size, pixels) = capture(&mut f, rule).unwrap();
+    assert_eq!(size, Size::from((100, 100)));
+    assert_wallpaper(&pixels);
 
-    let mut shadow_elements = Vec::new();
-    state.backend.with_primary_renderer(|renderer| {
-        tile.render_shadow(renderer, shadow_loc, false, &mut |elem| {
-            shadow_elements.push(elem);
-        });
-    });
-
-    assert!(!shadow_elements.is_empty(), "shadow elements must be generated");
-
-    let scale = Scale::from(1.0);
-    let bounds = encompassing_geo(scale, shadow_elements.iter());
-
-    // Window size is 100x100, border is 6.0, outer border box is (-6, -6, 112, 112).
-    // The center of the outer border box is (-6 + 112 / 2, -6 + 112 / 2) = (50.0, 50.0).
-    // The shadow bounds must be symmetrically centered around (50, 50).
-    let center_x = bounds.loc.x as f64 + (bounds.size.w as f64) / 2.0;
-    let center_y = bounds.loc.y as f64 + (bounds.size.h as f64) / 2.0;
-    assert_eq!(center_x, 50.0);
-    // Config default shadow offset.y is 5.0, so center_y is 50.0 + 5.0 = 55.0.
-    assert_eq!(center_y, 55.0);
-
-    // If the uncorrected win_loc were passed (the bug), shadow would center at (56.0, 61.0).
-    let mut uncorrected_elements = Vec::new();
-    state.backend.with_primary_renderer(|renderer| {
-        tile.render_shadow(renderer, win_loc, false, &mut |elem| {
-            uncorrected_elements.push(elem);
-        });
-    });
-    let uncorrected_bounds = encompassing_geo(scale, uncorrected_elements.iter());
-    let uncorrected_center_x =
-        uncorrected_bounds.loc.x as f64 + (uncorrected_bounds.size.w as f64) / 2.0;
-    let uncorrected_center_y =
-        uncorrected_bounds.loc.y as f64 + (uncorrected_bounds.size.h as f64) / 2.0;
-    assert_eq!(uncorrected_center_x, 56.0);
-    assert_eq!(uncorrected_center_y, 61.0);
-}
-
-#[test]
-fn screenshot_transparency_preservation_no_shadow_under_window() {
-    let mut f = set_up_with_border(0.0);
-
-    let window = f.niri().layout.windows().next().unwrap().1.window.clone();
-
-    let state = f.niri_state();
-    let tile = state
-        .niri
-        .layout
-        .find_tile_for_window(&window)
-        .expect("tile should be found");
-
-    let win_loc = Point::from((0.0, 0.0));
-    let scale = Scale::from(1.0);
-    let window_center = Point::from((50, 50));
-
-    // When draw_behind_window is false (window-background "transparent"):
-    let mut transparent_shadow_elements = Vec::new();
-    state.backend.with_primary_renderer(|renderer| {
-        tile.render_shadow(renderer, win_loc, false, &mut |elem| {
-            transparent_shadow_elements.push(elem);
-        });
-    });
-
-    assert!(!transparent_shadow_elements.is_empty());
-    let center_covered = transparent_shadow_elements
+    assert!(f.niri().layout.open_overview());
+    f.niri_complete_animations();
+    let (overview_size, overview) = capture(&mut f, rule).unwrap();
+    assert_eq!(overview_size, size);
+    assert_eq!(overview.len(), pixels.len());
+    assert_wallpaper(&overview);
+    assert!(overview
+        .as_chunks::<4>()
+        .0
         .iter()
-        .any(|elem| elem.geometry(scale).contains(window_center));
-    assert!(
-        !center_covered,
-        "shadow quad must NOT cover the window center when window background is transparent"
-    );
-
-    // Red-Green check: when draw_behind_window is true, the center IS covered by the shadow quad.
-    let mut behind_shadow_elements = Vec::new();
-    state.backend.with_primary_renderer(|renderer| {
-        tile.render_shadow(renderer, win_loc, true, &mut |elem| {
-            behind_shadow_elements.push(elem);
-        });
-    });
-    let behind_center_covered = behind_shadow_elements
-        .iter()
-        .any(|elem| elem.geometry(scale).contains(window_center));
-    assert!(
-        behind_center_covered,
-        "when draw_behind_window is true, shadow quad covers behind the window"
-    );
-}
-
-#[test]
-fn screenshot_unrendered_tile_has_valid_shadow_bounds() {
-    let mut f = set_up_with_border(4.0);
-
-    let window = f.niri().layout.windows().next().unwrap().1.window.clone();
-
-    let state = f.niri_state();
-    let tile = state
-        .niri
-        .layout
-        .find_tile_for_window(&window)
-        .expect("tile should be found");
-
-    // Even if update_render_elements was not called previously on this tile,
-    // render_shadow must compute up-to-date shadow elements.
-    let mut elements = Vec::new();
-    state.backend.with_primary_renderer(|renderer| {
-        tile.render_shadow(renderer, Point::from((0.0, 0.0)), false, &mut |elem| {
-            elements.push(elem);
-        });
-    });
-
-    assert!(!elements.is_empty(), "unrendered tile must generate valid shadow elements");
-    let scale = Scale::from(1.0);
-    let bounds = encompassing_geo(scale, elements.iter());
-    assert!(bounds.size.w > 100);
-    assert!(bounds.size.h > 100);
-}
-
-#[test]
-fn screenshot_wallpaper_crop_on_moving_and_floating_windows() {
-    let mut f = set_up_with_border(0.0);
-
-    let output1 = f.niri_output(1);
-    let output2 = f.niri_output(2);
-
-    let window = f.niri().layout.windows().next().unwrap().1.window.clone();
-
-    // 1. Tiled window position on output 1.
-    let pos_tiled = f
-        .niri()
-        .layout
-        .tile_pos_for_window(&output1, &window);
-    assert!(pos_tiled.is_some(), "tiled window must have position on output 1");
-
-    // Output 2 does not have this window in its workspaces.
-    let pos_out2 = f
-        .niri()
-        .layout
-        .tile_pos_for_window(&output2, &window);
-    assert_eq!(pos_out2, None);
-
-    // 2. Floating window.
-    f.niri().layout.toggle_window_floating(None);
-
-    let pos_floating = f
-        .niri()
-        .layout
-        .tile_pos_for_window(&output1, &window);
-    assert!(pos_floating.is_some(), "floating window must have valid position on output 1");
-
-    // 3. Interactive move state.
-    f.niri().layout.interactive_move_begin(
-        window.clone(),
-        &output1,
-        Point::from((500.0, 400.0)),
-    );
-
-    let pos_moving = f
-        .niri()
-        .layout
-        .tile_pos_for_window(&output1, &window);
-    assert!(pos_moving.is_some(), "moving window must have position on its output");
-    assert_ne!(pos_moving.unwrap(), Point::from((0.0, 0.0)));
+        .zip(pixels.as_chunks::<4>().0)
+        .all(|(a, b)| matches(a, *b)));
 }

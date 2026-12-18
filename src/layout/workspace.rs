@@ -2120,12 +2120,12 @@ pub(super) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {
 
     // Smithay rounds the output size. Only snap edges with no exclusive zone.
     let expected_unzoned_w = output_size.w.round() as i32;
-    if zone.size.w > 0 && zone.loc.x + zone.size.w == expected_unzoned_w {
+    if zone.size.w > 0 && zone.loc.x.checked_add(zone.size.w) == Some(expected_unzoned_w) {
         working_area.size.w = (output_size.w - working_area.loc.x).max(0.);
     }
 
     let expected_unzoned_h = output_size.h.round() as i32;
-    if zone.size.h > 0 && zone.loc.y + zone.size.h == expected_unzoned_h {
+    if zone.size.h > 0 && zone.loc.y.checked_add(zone.size.h) == Some(expected_unzoned_h) {
         working_area.size.h = (output_size.h - working_area.loc.y).max(0.);
     }
 

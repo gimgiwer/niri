@@ -122,6 +122,8 @@ prefer-no-csd
 
 Configure defaults for window and screen screenshots.
 
+The desktop background for a window screenshot is sampled at the window's position in its workspace, before overview zoom. This includes stationary wallpaper visible through a transparent workspace background. A window lifted away from its workspace in overview has no wallpaper to sample.
+
 ```kdl
 screenshot {
     // Path where screenshots are saved. Formatted with strftime(3).
@@ -132,8 +134,8 @@ screenshot {
     // "transparent" (default), "desktop" / "wallpaper", or a color string.
     window-background "transparent"
 
-    // Whether window screenshots include drop shadows.
-    // Defaults to false.
+    // Keep client and compositor shadows. With false, crop the window
+    // to its declared geometry without clipping popups.
     include-shadows false
 
     // Outer canvas padding in logical pixels:

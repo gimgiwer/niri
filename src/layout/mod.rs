@@ -151,6 +151,11 @@ pub trait LayoutElement {
     /// I.e. if the element has CSD shadows, its buffer location will have negative coordinates.
     fn buf_loc(&self) -> Point<i32, Logical>;
 
+    /// Bounds of the surface tree and its popups relative to the window geometry.
+    fn surface_bounds(&self) -> Rectangle<i32, Logical> {
+        Rectangle::from_size(self.size())
+    }
+
     /// Checks whether a point is in the element's input region.
     ///
     /// The point is relative to the element's visual geometry.
@@ -898,6 +903,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn remove_output(&mut self, output: &Output) {
+        // Put the detached tile back before migrating its workspace off this output.
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if &move_.output == output {
+                self.interactive_move_end(&move_.tile.window().id().clone());
+            }
+        }
+
         self.monitor_set = match mem::take(&mut self.monitor_set) {
             MonitorSet::Normal {
                 mut monitors,
@@ -1613,7 +1625,7 @@ impl<W: LayoutElement> Layout<W> {
                         Some(WorkspaceSwitch::Gesture(gesture))
                             if gesture.current_idx.floor() == workspace_idx as f64
                                 || gesture.current_idx.ceil() == workspace_idx as f64 => {}
-                        _ => mon.switch_workspace(workspace_idx),
+                        _ => mon.switch_workspace(workspace_idx, true),
                     }
 
                     return;
@@ -1649,7 +1661,7 @@ impl<W: LayoutElement> Layout<W> {
                         Some(WorkspaceSwitch::Gesture(gesture))
                             if gesture.current_idx.floor() == workspace_idx as f64
                                 || gesture.current_idx.ceil() == workspace_idx as f64 => {}
-                        _ => mon.switch_workspace(workspace_idx),
+                        _ => mon.switch_workspace(workspace_idx, true),
                     }
 
                     return;
@@ -1700,7 +1712,19 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn windows_for_output(&self, output: &Output) -> impl Iterator<Item = &W> + '_ {
-        let is_on_output = self.interactive_move_visible_on_output(output);
+        self.windows_on_output(output, true)
+    }
+
+    pub(crate) fn windows_owned_by_output(&self, output: &Output) -> impl Iterator<Item = &W> + '_ {
+        self.windows_on_output(output, false)
+    }
+
+    fn windows_on_output(
+        &self,
+        output: &Output,
+        include_drag_overlap: bool,
+    ) -> impl Iterator<Item = &W> + '_ {
+        let is_on_output = include_drag_overlap && self.interactive_move_visible_on_output(output);
 
         let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
             panic!()
@@ -1710,7 +1734,7 @@ impl<W: LayoutElement> Layout<W> {
             .interactive_move
             .as_ref()
             .and_then(|x| x.moving())
-            .filter(|_| is_on_output)
+            .filter(|move_| move_.output == *output || is_on_output)
             .map(|move_| move_.tile.window())
             .into_iter();
 
@@ -1731,7 +1755,7 @@ impl<W: LayoutElement> Layout<W> {
             .interactive_move
             .as_mut()
             .and_then(|x| x.moving_mut())
-            .filter(|_| is_on_output)
+            .filter(|move_| move_.output == *output || is_on_output)
             .map(|move_| move_.tile.window_mut())
             .into_iter();
 
@@ -2357,39 +2381,39 @@ impl<W: LayoutElement> Layout<W> {
         monitor.move_column_to_workspace(idx, activate);
     }
 
-    pub fn switch_workspace_up(&mut self) {
+    pub fn switch_workspace_up(&mut self, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_up();
+        monitor.switch_workspace_up(animate);
     }
 
-    pub fn switch_workspace_down(&mut self) {
+    pub fn switch_workspace_down(&mut self, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_down();
+        monitor.switch_workspace_down(animate);
     }
 
-    pub fn switch_workspace(&mut self, idx: usize) {
+    pub fn switch_workspace(&mut self, idx: usize, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace(idx);
+        monitor.switch_workspace(idx, animate);
     }
 
-    pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize) {
+    pub fn switch_workspace_auto_back_and_forth(&mut self, idx: usize, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_auto_back_and_forth(idx);
+        monitor.switch_workspace_auto_back_and_forth(idx, animate);
     }
 
-    pub fn switch_workspace_previous(&mut self) {
+    pub fn switch_workspace_previous(&mut self, animate: bool) {
         let Some(monitor) = self.active_monitor() else {
             return;
         };
-        monitor.switch_workspace_previous();
+        monitor.switch_workspace_previous(animate);
     }
 
     pub fn consume_into_column(&mut self) {
@@ -2944,8 +2968,11 @@ impl<W: LayoutElement> Layout<W> {
             output.is_none_or(|output| self.interactive_move_rect_on_output(output).is_some());
 
         if is_overlapping {
+            let zoom = self.overview_zoom();
             if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
-                let view_rect = Rectangle::from_size(move_.tile.tile_size());
+                let pos = move_.tile_render_location(zoom);
+                let view_rect =
+                    Rectangle::new(pos.upscale(-1.), output_size(&move_.output)).downscale(zoom);
                 move_.tile.update_render_elements(true, view_rect);
             }
         }
@@ -4535,18 +4562,18 @@ impl<W: LayoutElement> Layout<W> {
         &self,
         output: &Output,
     ) -> Option<(Point<f64, Logical>, Scale<f64>)> {
-        self.interactive_move_rect_on_output_with_padding(output, 60.0)
+        self.interactive_move_geometry_on_output(output, true)
     }
 
-    fn interactive_move_visible_on_output(&self, output: &Output) -> bool {
-        self.interactive_move_rect_on_output_with_padding(output, 0.0)
+    pub(crate) fn interactive_move_visible_on_output(&self, output: &Output) -> bool {
+        self.interactive_move_geometry_on_output(output, false)
             .is_some()
     }
 
-    fn interactive_move_rect_on_output_with_padding(
+    fn interactive_move_geometry_on_output(
         &self,
         output: &Output,
-        shadow_pad: f64,
+        include_decorations: bool,
     ) -> Option<(Point<f64, Logical>, Scale<f64>)> {
         let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
             return None;
@@ -4555,13 +4582,11 @@ impl<W: LayoutElement> Layout<W> {
         let zoom = self.overview_zoom();
         let pos_in_backdrop = move_.tile_render_location_for_output(output, zoom);
 
-        // Include shadow margin so the window doesn't pop in abruptly at the edge.
-        let padding = Point::from((shadow_pad, shadow_pad)).upscale(zoom);
-        let window_rect = Rectangle::new(
-            pos_in_backdrop - padding,
-            (move_.tile.tile_size() + Size::from((shadow_pad * 2.0, shadow_pad * 2.0)))
-                .upscale(zoom),
-        );
+        let mut window_rect = move_
+            .tile
+            .interactive_move_bounds(include_decorations)
+            .upscale(zoom);
+        window_rect.loc += pos_in_backdrop;
         let output_rect = Rectangle::from_size(output_size(output));
 
         if window_rect.overlaps(output_rect) {
@@ -4574,6 +4599,27 @@ impl<W: LayoutElement> Layout<W> {
 
     pub(crate) fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {
         self.interactive_move_rect_on_output(output).is_some()
+    }
+
+    pub(crate) fn interactive_moving_window_id(&self) -> Option<&W::Id> {
+        let moving = self.interactive_move.as_ref()?.moving()?;
+        Some(moving.tile.window().id())
+    }
+
+    pub(crate) fn interactive_move_owner(&self) -> Option<&Output> {
+        let moving = self.interactive_move.as_ref()?.moving()?;
+        Some(&moving.output)
+    }
+
+    pub(crate) fn interactive_move_is_active(&self) -> bool {
+        self.interactive_move.is_some()
+    }
+
+    pub fn interactive_move_is_moving(&self) -> bool {
+        matches!(
+            &self.interactive_move,
+            Some(InteractiveMoveState::Moving(_))
+        )
     }
 
     pub fn dnd_update(&mut self, output: Output, pointer_pos_within_output: Point<f64, Logical>) {
@@ -5052,8 +5098,8 @@ impl<W: LayoutElement> Layout<W> {
 
         move_
             .tile
-            .render(ctx, pos_in_backdrop, xray_pos, true, &mut |elem| {
-                push(RescaleRenderElement::from_element(elem, render_pos, zoom));
+            .render_at_scale(ctx, pos_in_backdrop, scale, xray_pos, true, &mut |elem| {
+                push(RescaleRenderElement::from_element(elem, render_pos, zoom))
             });
     }
 
@@ -5218,29 +5264,53 @@ impl<W: LayoutElement> Layout<W> {
             .find(|tile| tile.window().id() == window)
     }
 
-    pub(crate) fn tile_pos_for_window(
+    pub(crate) fn window_has_active_decorations(&self, window: &W::Id) -> bool {
+        if let Some(move_) = self.interactive_move.as_ref().and_then(|x| x.moving()) {
+            return move_.tile.window().id() == window;
+        }
+
+        // In the overview each workspace on the active monitor has its own active window.
+        self.is_active
+            && self.active_monitor_ref().is_some_and(|mon| {
+                mon.workspaces
+                    .iter()
+                    .filter_map(|ws| ws.active_window())
+                    .any(|win| win.id() == window)
+            })
+    }
+
+    pub(crate) fn window_pos_in_wallpaper(
         &self,
         output: &Output,
         window: &W::Id,
     ) -> Option<Point<f64, Logical>> {
         if let Some(move_) = self.interactive_move.as_ref().and_then(|x| x.moving()) {
             if move_.tile.window().id() == window && &move_.output == output {
-                return Some(move_.tile_render_location(1.));
+                // A tile lifted in overview doesn't belong to any workspace's wallpaper.
+                if self.overview_zoom() != 1. {
+                    return None;
+                }
+                return Some(
+                    move_.tile_render_location(1.)
+                        + move_.tile.window_loc()
+                        + move_.tile.bob_offset(),
+                );
             }
         }
 
-        if let Some(mon) = self.monitor_for_output(output) {
-            for (ws, ws_geo) in mon.workspaces_with_render_geo() {
-                for (t, pos, _) in ws.tiles_with_render_positions() {
-                    if t.window().id() == window {
-                        return Some(ws_geo.loc + pos);
-                    }
+        // Capture at the native window size and sample the matching workspace coordinates
+        // before the overview zoom or workspace translation is applied to either one.
+        let mon = self.monitor_for_output(output)?;
+        for (ws, _) in mon.workspaces_with_render_geo() {
+            for (tile, pos, visible) in ws.tiles_with_render_positions() {
+                if visible && tile.window().id() == window {
+                    return Some(pos + tile.window_loc() + tile.bob_offset());
                 }
             }
         }
-
         None
     }
+
     pub fn is_overview_open(&self) -> bool {
         self.overview_open
     }

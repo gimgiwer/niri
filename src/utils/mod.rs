@@ -313,12 +313,26 @@ pub fn make_screenshot_path(config: &Config) -> anyhow::Result<Option<PathBuf>> 
     Ok(Some(path))
 }
 
+/// Convert the renderer's premultiplied RGBA into straight-alpha PNG data in place.
 pub fn write_png_rgba8(
     w: impl Write,
     width: u32,
     height: u32,
-    pixels: &[u8],
+    pixels: &mut [u8],
 ) -> Result<(), png::EncodingError> {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        match alpha {
+            0 => pixel[..3].fill(0),
+            255 => (),
+            _ => {
+                for channel in &mut pixel[..3] {
+                    let value = (u32::from(*channel) * 255 + alpha / 2) / alpha;
+                    *channel = std::cmp::min(value, 255) as u8;
+                }
+            }
+        }
+    }
     let mut encoder = png::Encoder::new(w, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -558,12 +572,15 @@ pub fn show_screenshot_notification(image_path: Option<&Path>) -> anyhow::Result
     let conn = zbus::blocking::Connection::session()?;
 
     // Try to add the screenshot as an image if possible.
-    let mut image_url = None;
+    let mut hints = HashMap::from([
+        ("transient", zvariant::Value::Bool(true)),
+        ("urgency", zvariant::Value::U8(1)),
+    ]);
     if let Some(path) = image_path {
         match path.canonicalize() {
             Ok(path) => match glib::filename_to_uri(path, None) {
                 Ok(url) => {
-                    image_url = Some(url);
+                    hints.insert("image-path", zvariant::Value::Str(url.to_string().into()));
                 }
                 Err(err) => {
                     warn!("error converting screenshot path to file url: {err:?}");
@@ -585,14 +602,11 @@ pub fn show_screenshot_notification(image_path: Option<&Path>) -> anyhow::Result
         &(
             "niri",
             0u32,
-            image_url.as_ref().map(|url| url.as_str()).unwrap_or(""),
+            "niri",
             "Screenshot captured",
             "You can paste the image from the clipboard.",
             actions,
-            HashMap::from([
-                ("transient", zvariant::Value::Bool(true)),
-                ("urgency", zvariant::Value::U8(1)),
-            ]),
+            hints,
             -1,
         ),
     )?;

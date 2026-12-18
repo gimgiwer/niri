@@ -61,6 +61,7 @@ window-rule {
     scroll-factor 0.75
     pinch-sensitivity 1.25
     on-xdg-activate "focus"
+    grab-mouse-when-focused false
 
     focus-ring {
         // off
@@ -102,6 +103,7 @@ window-rule {
     clip-to-geometry true
     tiled-state true
     baba-is-float true
+    offscreen-fps 5
 
     background-effect {
         xray true
@@ -659,6 +661,22 @@ window-rule {
 }
 ```
 
+#### `grab-mouse-when-focused`
+
+<sup>Since: next release</sup>
+
+Forces your mouse to stay within the window while the window is in focus.
+Primarily intended for games that do not properly grab the mouse.
+
+```kdl
+// Grab focus when the game is focused.
+window-rule {
+    match app-id=r#"^com\.faultygrab\.game$"#
+
+    grab-mouse-when-focused true
+}
+```
+
 #### `opacity`
 
 Set the opacity of the window.
@@ -980,20 +998,6 @@ window-rule {
 }
 ```
 
-#### `fullscreen-backdrop-color`
-
-<sup>Since: next release</sup>
-
-Override the solid backdrop color rendered behind this window when it is fullscreen.
-Can be set to `"transparent"`, or a color in hex format (e.g. `"#000000"` or `"#12345680"`).
-
-```kdl
-window-rule {
-    match app-id="foot"
-    fullscreen-backdrop-color "transparent"
-}
-```
-
 #### `screenshot`
 
 <sup>Since: next release</sup>
@@ -1001,7 +1005,7 @@ window-rule {
 Override window screenshot options for matching windows:
 
 - `window-background`: `"transparent"`, `"desktop"` / `"wallpaper"`, or a color string like `"#1a1b26"`.
-- `include-shadows`: `true` or `false`.
+- `include-shadows`: with `true`, keep client and compositor shadows. With `false`, crop the window to its declared geometry without clipping popups.
 - `padding`: logical pixels (single number, pair `top/bottom left/right`, or four values `top right bottom left`).
 - `padding-background`: canvas fill outside the window (`"transparent"`, `"desktop"`, or color).
 
@@ -1016,6 +1020,22 @@ window-rule {
         padding 16
         padding-background "#ffffff"
     }
+}
+```
+
+#### `fullscreen-backdrop-color`
+
+<sup>Since: next release</sup>
+
+Override the solid backdrop color rendered behind this window when it is fullscreen.
+Can be set to `"transparent"`, or a color in hex format (e.g. `"#000000"` or `"#12345680"`).
+
+A translucent or transparent backdrop keeps the window's `opacity` rule in fullscreen. With an opaque backdrop, the window fades to full opacity as it enters fullscreen. In either case, the window can still use transparency in its own content.
+
+```kdl
+window-rule {
+    match app-id="foot"
+    fullscreen-backdrop-color "transparent"
 }
 ```
 
@@ -1060,6 +1080,28 @@ window-rule {
 https://github.com/user-attachments/assets/3f4cb1a4-40b2-4766-98b7-eec014c19509
 
 </video>
+
+#### `offscreen-fps`
+
+<sup>Since: next release</sup>
+
+Keep a window redrawing even when it's invisible.
+
+Normally, niri (and other Wayland compositors) stop invisible windows from redrawing (when they're outside the view, or on a different workspace, or obscured by other windows).
+This helps conserve resources, and is actually required by some apps like Firefox to correctly detect when its window is occluded.
+
+However, it causes problems with some games that use VSync and aren't prepared to hang for a long time.
+In this case, you can set `offscreen-fps` to some low FPS value (up to 30; higher means more power drain).
+Then, niri will keep telling this window to draw new frames at roughly this FPS at all times.
+
+```kdl
+// Keep some game running at ~5 FPS even when the window is invisible.
+window-rule {
+    match app-id="^steam_app_12345$" // Some Steam game
+
+    offscreen-fps 5
+}
+```
 
 #### `background-effect`
 

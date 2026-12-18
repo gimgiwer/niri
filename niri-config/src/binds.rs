@@ -384,14 +384,17 @@ pub enum Action {
     #[knuffel(skip)]
     CenterWindowById(u64),
     CenterVisibleColumns,
-    FocusWorkspaceDown,
+    FocusWorkspaceDown(#[knuffel(property(name = "skip-animation"), default)] bool),
     #[knuffel(skip)]
     FocusWorkspaceDownUnderMouse,
-    FocusWorkspaceUp,
+    FocusWorkspaceUp(#[knuffel(property(name = "skip-animation"), default)] bool),
     #[knuffel(skip)]
     FocusWorkspaceUpUnderMouse,
-    FocusWorkspace(#[knuffel(argument)] WorkspaceReference),
-    FocusWorkspacePrevious,
+    FocusWorkspace(
+        #[knuffel(argument)] WorkspaceReference,
+        #[knuffel(property(name = "skip-animation"), default)] bool,
+    ),
+    FocusWorkspacePrevious(#[knuffel(property(name = "skip-animation"), default)] bool),
     MoveWindowToWorkspaceDown(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveWindowToWorkspaceUp(#[knuffel(property(name = "focus"), default = true)] bool),
     MoveWindowToWorkspace(
@@ -581,15 +584,19 @@ pub enum Action {
     GlobalShortcutActivateAction(u32),
     #[knuffel(skip)]
     GlobalShortcutDeactivateAction(u32),
+    #[knuffel(skip)]
+    ForceSendFrameCallbacks,
 
     // Doesn't look like knuffel allows gating on #[cfg(test)]...
     #[knuffel(skip)]
     TestAction,
 }
 
-impl From<niri_ipc::Action> for Action {
-    fn from(value: niri_ipc::Action) -> Self {
-        match value {
+impl TryFrom<niri_ipc::Action> for Action {
+    type Error = miette::Error;
+
+    fn try_from(value: niri_ipc::Action) -> Result<Self, Self::Error> {
+        Ok(match value {
             niri_ipc::Action::Quit { skip_confirmation } => Self::Quit(skip_confirmation),
             niri_ipc::Action::ChangeVt { vt } => Self::ChangeVt(vt),
             niri_ipc::Action::PowerOffMonitors {} => Self::PowerOffMonitors,
@@ -606,7 +613,7 @@ impl From<niri_ipc::Action> for Action {
                 path,
             } => Self::ScreenshotScreen(write_to_disk, show_pointer, path),
             niri_ipc::Action::ScreenshotWindow {
-                id: None,
+                id,
                 write_to_disk,
                 show_pointer,
                 path,
@@ -615,41 +622,29 @@ impl From<niri_ipc::Action> for Action {
                 padding,
                 padding_background,
             } => {
-                let rule = crate::window_rule::WindowScreenshotRule {
+                let rule = crate::WindowScreenshotRule {
                     include_shadows,
-                    window_background: window_background.as_deref().and_then(|s| s.parse().ok()),
-                    padding: padding.as_deref().and_then(|s| s.parse().ok()),
-                    padding_background: padding_background.as_deref().and_then(|s| s.parse().ok()),
+                    window_background: window_background.as_deref().map(str::parse).transpose()?,
+                    padding: padding.as_deref().map(str::parse).transpose()?,
+                    padding_background: padding_background
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()?,
                 };
-                Self::ScreenshotWindowWithOptions {
-                    write_to_disk,
-                    show_pointer,
-                    path,
-                    rule,
-                }
-            }
-            niri_ipc::Action::ScreenshotWindow {
-                id: Some(id),
-                write_to_disk,
-                show_pointer,
-                path,
-                include_shadows,
-                window_background,
-                padding,
-                padding_background,
-            } => {
-                let rule = crate::window_rule::WindowScreenshotRule {
-                    include_shadows,
-                    window_background: window_background.as_deref().and_then(|s| s.parse().ok()),
-                    padding: padding.as_deref().and_then(|s| s.parse().ok()),
-                    padding_background: padding_background.as_deref().and_then(|s| s.parse().ok()),
-                };
-                Self::ScreenshotWindowById {
-                    id,
-                    write_to_disk,
-                    show_pointer,
-                    path,
-                    rule,
+                match id {
+                    Some(id) => Self::ScreenshotWindowById {
+                        id,
+                        write_to_disk,
+                        show_pointer,
+                        path,
+                        rule,
+                    },
+                    None => Self::ScreenshotWindowWithOptions {
+                        write_to_disk,
+                        show_pointer,
+                        path,
+                        rule,
+                    },
                 }
             }
             niri_ipc::Action::ToggleKeyboardShortcutsInhibit {} => {
@@ -770,12 +765,19 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::CenterWindow { id: None } => Self::CenterWindow,
             niri_ipc::Action::CenterWindow { id: Some(id) } => Self::CenterWindowById(id),
             niri_ipc::Action::CenterVisibleColumns {} => Self::CenterVisibleColumns,
-            niri_ipc::Action::FocusWorkspaceDown {} => Self::FocusWorkspaceDown,
-            niri_ipc::Action::FocusWorkspaceUp {} => Self::FocusWorkspaceUp,
-            niri_ipc::Action::FocusWorkspace { reference } => {
-                Self::FocusWorkspace(WorkspaceReference::from(reference))
+            niri_ipc::Action::FocusWorkspaceDown { skip_animation } => {
+                Self::FocusWorkspaceDown(skip_animation)
             }
-            niri_ipc::Action::FocusWorkspacePrevious {} => Self::FocusWorkspacePrevious,
+            niri_ipc::Action::FocusWorkspaceUp { skip_animation } => {
+                Self::FocusWorkspaceUp(skip_animation)
+            }
+            niri_ipc::Action::FocusWorkspace {
+                reference,
+                skip_animation,
+            } => Self::FocusWorkspace(WorkspaceReference::from(reference), skip_animation),
+            niri_ipc::Action::FocusWorkspacePrevious { skip_animation } => {
+                Self::FocusWorkspacePrevious(skip_animation)
+            }
             niri_ipc::Action::MoveWindowToWorkspaceDown { focus } => {
                 Self::MoveWindowToWorkspaceDown(focus)
             }
@@ -980,7 +982,8 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::SetWindowUrgent { id } => Self::SetWindowUrgent(id),
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),
             niri_ipc::Action::LoadConfigFile { path } => Self::LoadConfigFile(path),
-        }
+            niri_ipc::Action::ForceSendFrameCallbacks {} => Self::ForceSendFrameCallbacks,
+        })
     }
 }
 

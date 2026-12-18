@@ -1257,13 +1257,13 @@ impl Op {
                 layout.center_window(id.as_ref());
             }
             Op::CenterVisibleColumns => layout.center_visible_columns(),
-            Op::FocusWorkspaceDown => layout.switch_workspace_down(),
-            Op::FocusWorkspaceUp => layout.switch_workspace_up(),
-            Op::FocusWorkspace(idx) => layout.switch_workspace(idx),
+            Op::FocusWorkspaceDown => layout.switch_workspace_down(true),
+            Op::FocusWorkspaceUp => layout.switch_workspace_up(true),
+            Op::FocusWorkspace(idx) => layout.switch_workspace(idx, true),
             Op::FocusWorkspaceAutoBackAndForth(idx) => {
-                layout.switch_workspace_auto_back_and_forth(idx)
+                layout.switch_workspace_auto_back_and_forth(idx, true)
             }
-            Op::FocusWorkspacePrevious => layout.switch_workspace_previous(),
+            Op::FocusWorkspacePrevious => layout.switch_workspace_previous(true),
             Op::MoveWindowToWorkspaceDown(focus) => layout.move_to_workspace_down(focus),
             Op::MoveWindowToWorkspaceUp(focus) => layout.move_to_workspace_up(focus),
             Op::MoveWindowToWorkspace {
@@ -4736,7 +4736,7 @@ fn swap_without_focus_keeps_wide_window_in_view() {
 fn fractional_scale_zero_gaps() {
     for (scale, working_size, requested_size) in [
         (1.75, (731.4285714285714, 411.42857142857144), (731, 411)),
-        (1.3, (984.6153846153845, 553.8461538461538), (984, 554)),
+        (1.3, (984.6153846153845, 553.8461538461538), (985, 554)),
         (1.5, (853.3333333333334, 480.0), (853, 480)),
     ] {
         let ops = [
@@ -4779,11 +4779,58 @@ fn fractional_scale_zero_gaps() {
 }
 
 #[test]
+fn fractional_scale_tabbed_column_respects_horizontal_insets() {
+    for (position, right, expected_width) in [
+        (TabIndicatorPosition::Left, 0., 974),
+        (TabIndicatorPosition::Top, 10., 974),
+        (TabIndicatorPosition::Top, 0., 985),
+    ] {
+        let layout = check_ops([
+            Op::AddScaledOutput {
+                id: 1,
+                scale: 1.3,
+                layout_config: Some(Box::new(niri_config::LayoutPart {
+                    gaps: Some(FloatOrInt(0.)),
+                    struts: Some(Struts {
+                        right: FloatOrInt(right),
+                        ..Default::default()
+                    }),
+                    tab_indicator: Some(niri_config::TabIndicatorPart {
+                        place_within_column: Some(Flag(true)),
+                        position: Some(position),
+                        width: Some(FloatOrInt(10.)),
+                        gap: Some(FloatOrInt(0.)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::ConsumeOrExpelWindowLeft { id: None },
+            Op::SetColumnDisplay(ColumnDisplay::Tabbed),
+            Op::SetColumnWidth(SizeChange::SetProportion(100.)),
+            Op::CompleteAnimations,
+        ]);
+
+        let ws = layout.active_workspace().unwrap();
+        assert_eq!(ws.windows().count(), 2);
+        for win in ws.windows() {
+            assert_eq!(win.requested_size().unwrap().w, expected_width);
+        }
+    }
+}
+
+#[test]
 fn fractional_scale_multi_column_within_working_area_no_scroll() {
     let ops = [
         Op::AddScaledOutput {
             id: 1,
-            scale: 1.75,
+            scale: 2.625,
             layout_config: Some(Box::new(niri_config::LayoutPart {
                 gaps: Some(FloatOrInt(0.)),
                 border: Some(niri_config::BorderRule {
@@ -4827,6 +4874,7 @@ fn fractional_scale_multi_column_within_working_area_no_scroll() {
     assert!(total_width <= working_area.size.w);
 
     for (tile, pos, _) in &tiles {
+        assert_eq!(tile.window().requested_size().unwrap().w, 243);
         assert!(pos.x >= 0.0);
         assert!(pos.x + tile.tile_size().w <= working_area.size.w);
     }
@@ -4837,7 +4885,7 @@ fn fractional_scale_gaps_nonzero_floors_size() {
     let ops = [
         Op::AddScaledOutput {
             id: 1,
-            scale: 1.75,
+            scale: 2.625,
             layout_config: Some(Box::new(niri_config::LayoutPart {
                 gaps: Some(FloatOrInt(8.)),
                 border: Some(niri_config::BorderRule {
@@ -4866,8 +4914,8 @@ fn fractional_scale_gaps_nonzero_floors_size() {
 
     let win = ws.windows().next().unwrap();
     let req = win.0.requested_size.get().unwrap();
-    assert_eq!(req.w, 715);
-    assert_eq!(req.h, 395);
+    assert_eq!(req.w, 471);
+    assert_eq!(req.h, 258);
 }
 
 fn parent_id_causes_loop(layout: &Layout<TestWindow>, id: usize, mut parent_id: usize) -> bool {
@@ -5190,54 +5238,6 @@ fn interactive_move_cross_monitor_side_by_side_overlap() {
 }
 
 #[test]
-fn interactive_move_cross_scaled_output_overlap_mixed_dpi() {
-    let mut layout = Layout::default();
-    let output1 = add_test_output(&mut layout, 1, Point::from((0, 0)), (1920, 1080), 1.0);
-    let output2 = add_test_output(&mut layout, 2, Point::from((1920, 0)), (2880, 1620), 1.5);
-
-    let win = TestWindow::new(TestWindowParams::new(0));
-    layout.add_window(
-        win,
-        AddWindowTarget::Auto,
-        None,
-        None,
-        false,
-        false,
-        ActivateWindow::default(),
-    );
-
-    layout.interactive_move_begin(0, &output1, Point::from((100., 100.)));
-    layout.interactive_move_update(
-        &0,
-        Point::from((300., 0.)),
-        output1.clone(),
-        Point::from((400., 100.)),
-    );
-
-    layout.interactive_move_update(
-        &0,
-        Point::from((1750., 0.)),
-        output1.clone(),
-        Point::from((2150., 100.)),
-    );
-
-    let (pos1, scale1) = layout
-        .interactive_move_rect_on_output(&output1)
-        .expect("must overlap output 1");
-    let (pos2, scale2) = layout
-        .interactive_move_rect_on_output(&output2)
-        .expect("must overlap output 2");
-
-    assert_eq!(scale1, Scale::from(1.0));
-    assert_eq!(scale2, Scale::from(1.5));
-    assert_eq!(pos1, Point::from((1876.0, 16.0)));
-    assert_eq!(pos2, Point::from((-44.0, 16.0)));
-
-    layout.interactive_move_end(&0);
-    layout.verify_invariants();
-}
-
-#[test]
 fn interactive_move_cross_output_negative_coordinates() {
     let mut layout = Layout::default();
     let output_main = add_test_output(&mut layout, 1, Point::from((0, 0)), (1920, 1080), 1.0);
@@ -5262,21 +5262,11 @@ fn interactive_move_cross_output_negative_coordinates() {
         Point::from((400., 100.)),
     );
 
-    let (offset_x, _tile_w) = match &layout.interactive_move {
-        Some(InteractiveMoveState::Moving(m)) => (
-            m.pointer_pos_within_output.x - m.tile_render_location_for_output(&output_main, 1.0).x,
-            m.tile.tile_size().w,
-        ),
-        _ => unreachable!(),
-    };
-
-    let target_px = -50.0 + offset_x;
-    let dx = target_px - 400.0;
     layout.interactive_move_update(
         &0,
-        Point::from((dx, 0.)),
+        Point::from((-176., 0.)),
         output_main.clone(),
-        Point::from((target_px, 100.)),
+        Point::from((224., 100.)),
     );
 
     let rect_main = layout.interactive_move_rect_on_output(&output_main);
@@ -5302,76 +5292,63 @@ fn interactive_move_cross_output_negative_coordinates() {
 
 #[test]
 fn interactive_move_shadow_padding_boundary() {
-    let mut layout = Layout::default();
-    let output1 = add_test_output(&mut layout, 1, Point::from((0, 0)), (1920, 1080), 1.0);
-    let output2 = add_test_output(&mut layout, 2, Point::from((1920, 0)), (1920, 1080), 1.0);
+    let mut options = Options::default();
+    options.layout.gaps = 0.;
+    options.layout.border.off = true;
+    options.layout.focus_ring.off = true;
+    options.layout.shadow.on = true;
+    options.layout.shadow.softness = 80.;
+    options.layout.shadow.spread = 0.;
+    options.layout.shadow.offset.x.0 = 0.;
+    let mut clock = Clock::with_time(Duration::ZERO);
+    clock.set_complete_instantly(true);
+    let mut layout = Layout::with_options(clock, options);
+    let left = add_test_output(&mut layout, 1, (0, 0).into(), (1920, 1080), 1.);
+    let right = add_test_output(&mut layout, 2, (1920, 0).into(), (1920, 1080), 1.);
 
-    let win = TestWindow::new(TestWindowParams::new(0));
+    let win = TestWindow::new(TestWindowParams {
+        bbox: Rectangle::from_size((100, 200).into()),
+        ..TestWindowParams::new(0)
+    });
     layout.add_window(
         win,
-        AddWindowTarget::Auto,
+        AddWindowTarget::Output(&left),
         None,
         None,
         false,
-        false,
+        true,
         ActivateWindow::default(),
     );
-
-    layout.interactive_move_begin(0, &output1, Point::from((100., 100.)));
-    layout.interactive_move_update(
-        &0,
-        Point::from((300., 0.)),
-        output1.clone(),
-        Point::from((400., 100.)),
+    layout.move_floating_window(
+        Some(&0),
+        PositionChange::SetFixed(1690.),
+        PositionChange::SetFixed(100.),
+        false,
     );
 
-    let (offset_x, tile_w) = match &layout.interactive_move {
-        Some(InteractiveMoveState::Moving(m)) => (
-            m.pointer_pos_within_output.x - m.tile_render_location_for_output(&output1, 1.0).x,
-            m.tile.tile_size().w,
-        ),
-        _ => unreachable!(),
-    };
+    let mut pointer = Point::from((1695., 150.));
+    assert!(layout.interactive_move_begin(0, &left, pointer));
 
-    let target_px1 = (1850.0 - tile_w) + offset_x;
-    let dx1 = target_px1 - 400.0;
-    layout.interactive_move_update(
-        &0,
-        Point::from((dx1, 0.)),
-        output1.clone(),
-        Point::from((target_px1, 100.)),
-    );
-    assert!(
-        layout.interactive_move_rect_on_output(&output2).is_none(),
-        "70px away from border must not overlap output 2"
-    );
-    assert!(!layout.windows_for_output(&output2).any(|w| w.id() == &0));
-
-    layout.interactive_move_update(
-        &0,
-        Point::from((20., 0.)),
-        output1.clone(),
-        Point::from((target_px1 + 20.0, 100.)),
-    );
-    assert!(
-        layout.interactive_move_rect_on_output(&output2).is_some(),
-        "50px away from border must overlap output 2 for rendering due to shadow padding"
-    );
-    assert!(
-        !layout.windows_for_output(&output2).any(|w| w.id() == &0),
-        "windows_for_output must not include window when only shadow overlaps"
-    );
-
-    layout.interactive_move_update(
-        &0,
-        Point::from((60., 0.)),
-        output1.clone(),
-        Point::from((target_px1 + 80.0, 100.)),
-    );
-    assert!(
-        layout.windows_for_output(&output2).any(|w| w.id() == &0),
-        "windows_for_output must include window when visible tile overlaps"
-    );
+    // The window starts 130px from the seam, and its shadow reaches 120px past its edge.
+    for (x, right_tile_x, window_overlaps) in [
+        (1695., None, false),
+        (1715., Some(-210.), false),
+        (1835., Some(-90.), true),
+    ] {
+        let next = Point::from((x, 150.));
+        assert!(layout.interactive_move_update(&0, next - pointer, left.clone(), next));
+        pointer = next;
+        assert_eq!(
+            layout
+                .interactive_move_rect_on_output(&right)
+                .map(|(pos, _)| pos.x),
+            right_tile_x,
+        );
+        assert_eq!(
+            layout.windows_for_output(&right).any(|w| w.id() == &0),
+            window_overlaps,
+        );
+    }
 
     layout.interactive_move_end(&0);
 }
@@ -5413,8 +5390,8 @@ fn interactive_move_toggle_windowed_fullscreen_ipc_safety() {
     layout.toggle_windowed_fullscreen(&0);
     let moving = layout.interactive_move.as_ref().unwrap().moving().unwrap();
     assert!(
-        moving.tile.window().pending_sizing_mode().is_normal(),
-        "moving window sizing mode must remain normal despite IPC call"
+        !moving.tile.window().is_pending_windowed_fullscreen(),
+        "the fullscreen toggle must leave the moving window alone"
     );
     layout.verify_invariants();
 

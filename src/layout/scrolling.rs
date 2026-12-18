@@ -2990,6 +2990,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     }
 
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
+        self.fullscreen_tile_above_top_layer().map(Tile::window)
+    }
+
+    pub(super) fn fullscreen_tile_above_top_layer(&self) -> Option<&Tile<W>> {
         // Render above the top layer if we're on a fullscreen window and the view is stationary.
         if self.columns.is_empty() {
             return None;
@@ -3004,7 +3008,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return None;
         }
 
-        Some(col.tiles[col.active_tile_idx].window())
+        Some(&col.tiles[col.active_tile_idx])
     }
 
     pub fn render<R: NiriRenderer>(
@@ -4672,8 +4676,33 @@ impl<W: LayoutElement> Column<W> {
         let working_size = self.working_area.size;
         let extra_size = self.extra_size();
 
+        let spans_output =
+            |area: Rectangle<f64, Logical>| area.loc.x == 0. && area.size.w == self.view_size.w;
+        let flush = matches!(width, ColumnWidth::Proportion(1.))
+            && extra_size.w == 0.
+            && self.options.layout.gaps == 0.
+            && spans_output(self.parent_area)
+            && spans_output(self.working_area);
         let width = self.resolve_column_width(width);
-        let width = f64::max(f64::min(width, max_width), min_width);
+        let mut width = f64::max(f64::min(width, max_width), min_width);
+        if flush
+            && width == self.view_size.w
+            && self
+                .tiles
+                .iter()
+                .all(|tile| tile.window_width_for_tile_width(width) == width)
+        {
+            let output_px = (width * self.scale).round();
+            let rounded = width.round();
+            let rounded_px = (rounded * self.scale).round();
+            // Keep the old coverage when flooring exposes an edge that used to be clipped.
+            if (width.floor() * self.scale).round() < output_px
+                && rounded_px >= output_px
+                && rounded <= max_width
+            {
+                width = rounded;
+            }
+        }
         let max_tile_height = working_size.h - self.options.layout.gaps * 2. - extra_size.h;
 
         // If there are multiple windows in a column, clamp the non-auto window's height according

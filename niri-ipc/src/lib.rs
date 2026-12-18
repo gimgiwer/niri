@@ -295,7 +295,7 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long, action = clap::ArgAction::Set))]
         path: Option<String>,
 
-        /// Whether to include the window's drop shadow in the screenshot.
+        /// Keep client and compositor shadows instead of cropping to window geometry.
         #[cfg_attr(
             feature = "clap",
             arg(
@@ -664,17 +664,37 @@ pub enum Action {
     /// Center all fully visible columns on the screen.
     CenterVisibleColumns {},
     /// Focus the workspace below.
-    FocusWorkspaceDown {},
+    FocusWorkspaceDown {
+        /// Switch to the workspace instantly, without the workspace switch animation.
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        skip_animation: bool,
+    },
     /// Focus the workspace above.
-    FocusWorkspaceUp {},
+    FocusWorkspaceUp {
+        /// Switch to the workspace instantly, without the workspace switch animation.
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        skip_animation: bool,
+    },
     /// Focus a workspace by reference (index or name).
     FocusWorkspace {
         /// Reference (index or name) of the workspace to focus.
         #[cfg_attr(feature = "clap", arg())]
         reference: WorkspaceReferenceArg,
+
+        /// Switch to the workspace instantly, without the workspace switch animation.
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        skip_animation: bool,
     },
     /// Focus the previous workspace.
-    FocusWorkspacePrevious {},
+    FocusWorkspacePrevious {
+        /// Switch to the workspace instantly, without the workspace switch animation.
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        skip_animation: bool,
+    },
     /// Move the focused window to the workspace below.
     MoveWindowToWorkspaceDown {
         /// Whether the focus should follow the target workspace.
@@ -1226,6 +1246,11 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         path: Option<String>,
     },
+    /// Force-send frame callbacks to all windows.
+    ///
+    /// Can be useful to get currently-invisible windows to redraw,
+    /// e.g. after changing between light and dark style.
+    ForceSendFrameCallbacks {},
 }
 
 /// Change in window or column size.

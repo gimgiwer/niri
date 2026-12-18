@@ -364,10 +364,9 @@ debug {
 
 <sup>Since: next release</sup>
 
-Keep idle secondary GPUs active and use their own renderers and buffer allocation.
+Keep idle secondary GPUs and their renderers active.
 
 Use this flag to work around display hotplug, wakeup, or rendering failures on secondary GPUs.
-Changing it while niri runs reconnects secondary outputs and ends their DRM leases.
 
 See [GPUs](./GPUs.md#power-management) for details.
 

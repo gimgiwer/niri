@@ -654,3 +654,49 @@ fn fractional_scale_working_area_preserves_exclusive_zones() {
     assert_eq!(working_area.size.w, 0.0);
     assert_eq!(working_area.size.h, 584.0);
 }
+
+#[test]
+fn fractional_scale_working_area_on_rotated_output() {
+    let config = Config::parse_mem(
+        r#"
+        output "headless-1" {
+            scale 1.75
+            transform "90"
+        }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1280, 720));
+    let id = f.add_client();
+
+    let layer = f.client(id).create_layer(None, Layer::Top, "");
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        anchor: Some(Anchor::Right | Anchor::Top | Anchor::Bottom),
+        size: Some((25, 0)),
+        exclusive_zone: Some(25),
+        ..Default::default()
+    });
+    layer.commit();
+    f.roundtrip(id);
+
+    let layer = f.client(id).layer(&surface);
+    layer.attach_new_buffer();
+    layer.set_size(25, 731);
+    layer.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    let output = f.niri_output(1);
+    let working_area = f
+        .niri()
+        .layout
+        .monitor_for_output(&output)
+        .unwrap()
+        .working_area();
+
+    assert_eq!(working_area.loc.x, 0.);
+    assert_eq!(working_area.loc.y, 0.);
+    assert_eq!(working_area.size.w, 386.);
+    assert_eq!(working_area.size.h, 731.4285714285714);
+}
