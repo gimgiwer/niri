@@ -7144,12 +7144,11 @@ impl Niri {
         }
 
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let alpha =
-            if mapped.sizing_mode().is_fullscreen() || mapped.is_ignoring_opacity_window_rule() {
-                1.
-            } else {
-                mapped.rules().opacity.unwrap_or(1.).clamp(0., 1.)
-            };
+        let tile = self
+            .layout
+            .find_tile_for_window(&mapped.window)
+            .context("cannot locate the window in the layout")?;
+        let alpha = tile.effective_window_alpha();
 
         // Pointer elements (top-most).
         let mut pointer_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
@@ -7194,27 +7193,25 @@ impl Niri {
 
         let mut shadow_elements: Vec<WindowScreenshotRenderElement> = Vec::new();
         if resolved.include_shadows {
-            if let Some(tile) = self.layout.find_tile_for_window(&mapped.window) {
-                let shadow_loc = match tile.visual_border_width() {
-                    Some(width) => win_loc - Point::from((width, width)),
-                    None => win_loc,
-                };
-                let draw_behind_window = match resolved.window_background {
-                    ScreenshotBackground::Transparent => false,
-                    ScreenshotBackground::Color(color) => color.a > 0.,
-                    ScreenshotBackground::Desktop => true,
-                };
-                let is_active = self.layout.window_has_active_decorations(&mapped.window);
-                tile.render_shadow(
-                    ctx.renderer,
-                    shadow_loc,
-                    is_active,
-                    draw_behind_window,
-                    &mut |elem| {
-                        shadow_elements.push(elem.into());
-                    },
-                );
-            }
+            let shadow_loc = match tile.visual_border_width() {
+                Some(width) => win_loc - Point::from((width, width)),
+                None => win_loc,
+            };
+            let draw_behind_window = match resolved.window_background {
+                ScreenshotBackground::Transparent => false,
+                ScreenshotBackground::Color(color) => color.a > 0.,
+                ScreenshotBackground::Desktop => true,
+            };
+            let is_active = self.layout.window_has_active_decorations(&mapped.window);
+            tile.render_shadow(
+                ctx.renderer,
+                shadow_loc,
+                is_active,
+                draw_behind_window,
+                &mut |elem| {
+                    shadow_elements.push(elem.into());
+                },
+            );
         }
 
         let base_geo =
