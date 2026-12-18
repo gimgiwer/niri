@@ -1005,6 +1005,8 @@ window-rule {
 Override the solid backdrop color rendered behind this window when it is fullscreen.
 Can be set to `"transparent"`, or a color in hex format (e.g. `"#000000"` or `"#12345680"`).
 
+A translucent or transparent backdrop keeps the window's `opacity` rule in fullscreen. With an opaque backdrop, the window fades to full opacity as it enters fullscreen. In either case, the window can still use transparency in its own content.
+
 ```kdl
 window-rule {
     match app-id="foot"
