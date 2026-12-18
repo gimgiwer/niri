@@ -31,7 +31,6 @@ use smithay::backend::drm::{
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
-use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
@@ -1564,7 +1563,11 @@ impl Tty {
 
         event_loop
             .insert_source(notifier, move |event, _, state| {
+                let paused = matches!(&event, SessionEvent::PauseSession);
                 state.backend.tty().on_session_event(&mut state.niri, event);
+                if paused {
+                    state.release_inputs_on_pause();
+                }
             })
             .unwrap();
 
@@ -1864,6 +1867,7 @@ impl Tty {
 
                 self.gpu_gate.open_allowed.store(false, Ordering::SeqCst);
                 self.cancel_gpu_work(niri);
+>>>>>>> refs/rewritten/merge-release-keys-on-suspend
                 self.libinput.suspend();
 
                 for device in self.devices.values_mut() {

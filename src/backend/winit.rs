@@ -14,7 +14,6 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{Color32F, DebugFlags, ImportDma, ImportEgl, Renderer};
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
-use smithay::input::keyboard::KeyboardSource;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -155,12 +154,7 @@ impl Winit {
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Focus(false) => {
-                    // Lost focus. Reset key pressed (like alt or windows key)
                     state.release_held_inputs(InputTime::now());
-
-                    if let Some(keyboard) = state.niri.seat.get_keyboard() {
-                        keyboard.release_source(state, KeyboardSource::MAIN);
-                    }
                 }
                 WinitEvent::Focus(true) => (),
                 WinitEvent::Redraw => {

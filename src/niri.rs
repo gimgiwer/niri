@@ -2605,6 +2605,10 @@ impl State {
                 }
             }
             Login1ToNiri::PrepareForSleep(start) => {
+                if start {
+                    // Closing the lid can suspend the system without a VT switch.
+                    self.release_inputs_on_pause();
+                }
                 trace!(
                     "login1 {}",
                     if start { "going to sleep" } else { "woke up" }
@@ -7587,9 +7591,12 @@ impl Niri {
     }
 
     pub fn clear_input_state(&mut self) {
-        self.suppressed_keys.clear();
+        // Auxiliary keyboards can still hold keys after the physical keyboard was released.
+        let held = self.seat.get_keyboard().unwrap().pressed_keys();
+        self.suppressed_keys.retain(|key| held.contains(key));
+        self.pending_release_binds
+            .retain(|key, _| held.contains(key));
         self.suppressed_buttons.clear();
-        self.pending_release_binds.clear();
         self.pending_mouse_release_binds.clear();
         self.pending_tablet_release_binds.clear();
 
