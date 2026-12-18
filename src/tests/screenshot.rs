@@ -300,6 +300,76 @@ fn transparent_shadow_has_no_shadow_padding() {
 }
 
 #[test]
+fn inactive_shadow_color_changes_the_crop() {
+    let rule = WindowScreenshotRule {
+        include_shadows: Some(true),
+        ..Default::default()
+    };
+    for (active, inactive) in [
+        ("#ff0000", "#00ff00"),
+        ("#ff0000", "transparent"),
+        ("transparent", "#00ff00"),
+    ] {
+        let mut config = Config::default();
+        config.layout.shadow.on = true;
+        config.layout.shadow.softness = 0.;
+        config.layout.shadow.spread = 5.;
+        config.layout.shadow.color = active.parse().unwrap();
+        config.layout.shadow.inactive_color = Some(inactive.parse().unwrap());
+        let mut f = set_up(config);
+        f.niri_complete_animations();
+
+        f.niri_focus_output(2);
+        let (size, pixels) = capture(&mut f, rule).unwrap();
+        if inactive == "transparent" {
+            assert_eq!(size, Size::from((100, 100)));
+        } else {
+            assert_eq!(size, Size::from((110, 110)));
+            let left = 4 * (50 * 110 + 2);
+            assert_eq!(&pixels[left..left + 4], &[0, 255, 0, 255]);
+        }
+    }
+}
+
+#[test]
+fn desktop_capture_after_unplug_during_move() {
+    let mut f = set_up(Config::default());
+    f.niri_complete_animations();
+    let output = f.niri_output(1);
+    let layout = &mut f.niri().layout;
+    let window = layout.focus().unwrap().window.clone();
+    assert!(layout.interactive_move_begin(window.clone(), &output, (60., 60.).into()));
+    assert!(layout.interactive_move_update(
+        &window,
+        (400., 0.).into(),
+        output.clone(),
+        (460., 60.).into(),
+    ));
+    assert!(layout.interactive_move_is_moving());
+    f.niri().remove_output(&output);
+    let rule = WindowScreenshotRule {
+        window_background: Some(ScreenshotBackground::Desktop),
+        ..Default::default()
+    };
+    let state = f.niri_state();
+    // The capture request still holds the old output even if the window was moved.
+    let mapped = state.niri.layout.windows().next().unwrap().1;
+    let error = state
+        .backend
+        .with_primary_renderer(|renderer| {
+            state
+                .niri
+                .render_window_screenshot(renderer, &output, mapped, false, Some(rule))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot capture a window on a disconnected output"
+    );
+}
+
+#[test]
 fn wallpaper_origin_tracks_window_geometry() {
     let mut f = set_up_with_border(6.);
     let output = f.niri_output(1);

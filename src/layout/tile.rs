@@ -808,6 +808,7 @@ impl<W: LayoutElement> Tile<W> {
         &self,
         renderer: &mut R,
         location: Point<f64, Logical>,
+        is_active: bool,
         draw_behind_window: bool,
         push: &mut dyn FnMut(ShadowRenderElement),
     ) {
@@ -828,13 +829,13 @@ impl<W: LayoutElement> Tile<W> {
             .layout
             .shadow
             .merged_with(&self.window.rules().shadow);
-        if !config.on || config.color.a == 0. {
+        let mut shadow = Shadow::new(config);
+        if !config.on || shadow.color(is_active).a == 0. {
             return;
         }
-        let mut shadow = Shadow::new(config);
         shadow.update_render_elements_draw_behind(
             self.animated_tile_size(),
-            true,
+            is_active,
             radius,
             self.scale,
             1. - expanded_progress as f32,

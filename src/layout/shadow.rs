@@ -1,6 +1,6 @@
 use std::iter::zip;
 
-use niri_config::CornerRadius;
+use niri_config::{Color, CornerRadius};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use crate::render_helpers::renderer::NiriRenderer;
@@ -24,6 +24,16 @@ impl Shadow {
 
     pub fn update_config(&mut self, config: niri_config::Shadow) {
         self.config = config;
+    }
+
+    pub(super) fn color(&self, is_active: bool) -> Color {
+        if is_active {
+            self.config.color
+        } else {
+            self.config
+                .inactive_color
+                .unwrap_or(self.config.color * 0.75)
+        }
     }
 
     pub fn update_shaders(&mut self) {
@@ -92,14 +102,7 @@ impl Shadow {
 
         let shader_size = box_size + Size::from((width, width)).upscale(2.);
 
-        let color = if is_active {
-            self.config.color
-        } else {
-            // Default to slightly more transparent.
-            self.config
-                .inactive_color
-                .unwrap_or(self.config.color * 0.75)
-        };
+        let color = self.color(is_active);
 
         let shader_geo = Rectangle::new(Point::from((-width, -width)), shader_size);
 
