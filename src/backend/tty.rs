@@ -421,6 +421,7 @@ fn prune_pending_device_inits<D, K: Eq + Hash>(
         pending.cancel(event_loop);
         false
     });
+}
 
 pub(crate) fn frame_flags(niri: &Niri, output: &Output) -> FrameFlags {
     let debug = &niri.config.borrow().debug;
