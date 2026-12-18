@@ -301,6 +301,50 @@ fn suspend_and_vt_release_physical_keys_without_releasing_suppressed_keys() {
 }
 
 #[test]
+fn losing_the_keyboard_cancels_the_window_switcher() {
+    let (mut f, id, surface) = set_up(CLEANUP_XKB);
+    run_f(&mut f, id, &surface, "+LALT +TAB -TAB");
+    assert!(f.niri().window_mru_ui.is_open());
+    f.niri_state().release_held_inputs(InputTime::now());
+    f.double_roundtrip(id);
+    assert!(!f.niri().window_mru_ui.is_open());
+    let events = run_f(&mut f, id, &surface, "+AC01 -AC01");
+    assert!(events.contains("surface key pressed: 30\n"), "{events}");
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+fn external_sleep_releases_keys_without_a_session_pause() {
+    use crate::dbus::freedesktop_login1::Login1ToNiri;
+
+    for pass_through in [true, false] {
+        let config = format!("{CLEANUP_XKB} binds {{ Shift+F1 pass-through={pass_through} {{ release {{ close-window; }}; }}; }}");
+        let (mut f, id, surface) = set_up(&config);
+        let press = run_f(&mut f, id, &surface, "+LFSH +FK01");
+        assert_eq!(press.contains("surface key pressed: 59\n"), pass_through);
+        let keyboard = f.niri().seat.get_keyboard().unwrap();
+        assert_eq!(keyboard.pressed_keys().len(), 2);
+        f.niri_state()
+            .on_login1_msg(Login1ToNiri::PrepareForSleep(true));
+        assert!(keyboard.pressed_keys().is_empty());
+        f.niri_state().release_held_inputs(InputTime::now());
+        f.niri_state()
+            .on_login1_msg(Login1ToNiri::PrepareForSleep(false));
+        f.double_roundtrip(id);
+        assert_eq!(f.niri().test_action_count, 1);
+        let events = run_f(&mut f, id, &surface, "-FK01 -LFSH +AE12 -AE12");
+        assert_eq!(events.matches("surface key released: 42\n").count(), 1);
+        assert_eq!(
+            events.matches("surface key released: 59\n").count(),
+            usize::from(pass_through),
+            "{events}"
+        );
+        assert!(events.contains("+AE12  21 XK_equal\n"), "{events}");
+        assert_eq!(f.niri().test_action_count, 1);
+    }
+}
+
+#[test]
 fn running_captured_releases_does_not_release_new_keys() {
     let config = format!("{CLEANUP_XKB} binds {{ F1 {{ release {{ close-window; }}; }}; }}");
     let (mut f, id, surface) = set_up(&config);

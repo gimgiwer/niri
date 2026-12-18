@@ -28,7 +28,6 @@ use smithay::backend::drm::{
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
-use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
@@ -484,15 +483,7 @@ impl Tty {
                 let paused = matches!(&event, SessionEvent::PauseSession);
                 state.backend.tty().on_session_event(&mut state.niri, event);
                 if paused {
-                    // Clear the old input state before the next session event can resume input.
-                    // Run the captured bindings later: they can themselves switch VT or suspend.
-                    let time = InputTime::now();
-                    let binds = state.take_held_input_releases(time);
-                    if !binds.is_empty() {
-                        state.niri.event_loop.insert_idle(move |state| {
-                            state.run_held_input_releases(binds, time);
-                        });
-                    }
+                    state.release_inputs_on_pause();
                 }
             })
             .unwrap();
