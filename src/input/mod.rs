@@ -23,7 +23,7 @@ use smithay::backend::libinput::LibinputInputBackend;
 use smithay::desktop::layer_map_for_output;
 use smithay::input::dnd::DnDGrab;
 use smithay::input::keyboard::{
-    keysyms, FilterResult, KeyboardSource, Keysym, Layout, ModifiersState,
+    keysyms, xkb, FilterResult, KeyboardSource, Keysym, Layout, ModifiersState,
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, Focus, GestureHoldBeginEvent,
@@ -184,6 +184,11 @@ impl State {
 
         // Make sure some logic like workspace clean-up has a chance to run before doing actions.
         self.niri.advance_animations();
+
+        // Don't move the cursor back after the user has started interacting.
+        if self.niri.startup_focus_pending && should_activate_monitors(&event) {
+            self.niri.startup_focus_pending = false;
+        }
 
         if self.niri.monitors_active {
             // Notify the idle-notifier of activity.
@@ -550,13 +555,19 @@ impl State {
             event.key_code(),
             event.state(),
             |this, mods, keysym| {
+                let key_code = keysym.raw_code();
+                if pressed {
+                    // A source can disappear without filtering its final release.
+                    this.niri.suppressed_keys.remove(&key_code);
+                    this.niri.pending_release_binds.remove(&key_code);
+                }
+
                 // Start/stop compositor-side key repeat.
                 //
                 // We do it here inside the input_intercept() filter closure because by now
                 // input_intercept() had reconciled keys from different keyboard `source`s.
                 //
-                // Keys that are consumed_by_a11y don't make it to suppressed_keys,
-                // so we need to check for it explicitly.
+                // Accessibility grabs should not start client key repeat.
                 //
                 // !pressed is not strictly needed but it's good to have just in case
                 // (it can only cancel an ongoing repeat).
@@ -586,7 +597,6 @@ impl State {
                     );
                 }
 
-                let key_code = keysym.raw_code();
                 let modifiers = modifiers_from_state(*mods);
 
                 // When resolving a bind, we can try three keysyms:
@@ -699,6 +709,7 @@ impl State {
                         return bind_intercept_result(bind, forward);
                     }
 
+                    this.niri.suppressed_keys.insert(key_code);
                     return ShouldInterceptResult::InterceptOnly;
                 }
 
@@ -774,6 +785,20 @@ impl State {
                         raw,
                         pressed,
                         modifiers,
+                        |key| {
+                            let xkb = keysym.xkb();
+                            let xkb = xkb.lock().unwrap();
+                            // SAFETY: state and keymap do not outlive the lock.
+                            unsafe {
+                                consumed_modifiers(
+                                    xkb.state(),
+                                    xkb.keymap(),
+                                    key_code,
+                                    key,
+                                    modifiers,
+                                )
+                            }
+                        },
                         this.niri.config.borrow().input.disable_power_key_handling,
                         is_inhibiting_shortcuts,
                         is_locked,
@@ -929,15 +954,59 @@ impl State {
         self.do_action(action, allowed_when_locked, time);
     }
 
-    /// Forgets all held inputs, running the release actions of anything that was still held.
+    /// Releases held physical keys and runs pending release actions.
     pub fn release_held_inputs(&mut self, time: InputTime) {
+        let binds = self.take_held_input_releases(time);
+        self.run_held_input_releases(binds, time);
+    }
+
+    pub(crate) fn release_inputs_on_pause(&mut self) {
+        // Clear keys before the next session event. Release actions may themselves
+        // switch VT or suspend, so defer just those actions.
+        let time = InputTime::now();
+        let binds = self.take_held_input_releases(time);
+        if !binds.is_empty() {
+            self.niri.event_loop.insert_idle(move |state| {
+                state.run_held_input_releases(binds, time);
+            });
+        }
+    }
+
+    pub(crate) fn take_held_input_releases(&mut self, time: InputTime) -> Vec<Bind> {
         let mut binds = Vec::new();
-        binds.extend(
-            self.niri
-                .pending_release_binds
-                .drain()
-                .map(|(_, bind)| bind),
-        );
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        for key in keyboard.pressed_keys() {
+            // Unlike release_source(), this doesn't send releases for intercepted presses.
+            let Some((result, mods_changed)) = keyboard.input_intercept(
+                KeyboardSource::MAIN,
+                self,
+                key,
+                KeyState::Released,
+                |this, _, _| {
+                    released_key_intercept_result(
+                        &mut this.niri.suppressed_keys,
+                        &mut this.niri.pending_release_binds,
+                        key,
+                    )
+                },
+            ) else {
+                continue;
+            };
+
+            if result.should_forward() {
+                keyboard.input_forward(
+                    self,
+                    key,
+                    KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    mods_changed,
+                );
+            } else if mods_changed {
+                keyboard.advertise_modifier_state(self);
+            }
+            binds.extend(result.into_bind());
+        }
         binds.extend(
             self.niri
                 .pending_mouse_release_binds
@@ -951,9 +1020,13 @@ impl State {
                 .map(|(_, bind)| bind),
         );
 
-        // Forget the rest of the input state: the releases will never arrive.
+        // A synthetic release must not confirm a window selection.
+        self.niri.cancel_mru();
         self.niri.clear_input_state();
+        binds
+    }
 
+    pub(crate) fn run_held_input_releases(&mut self, binds: Vec<Bind>, time: InputTime) {
         for bind in binds {
             self.handle_bind(bind, false, time);
         }
@@ -1092,6 +1165,30 @@ impl State {
                             write_to_disk,
                             show_pointer,
                             path,
+                            None,
+                        ) {
+                            warn!("error taking screenshot: {err:?}");
+                        }
+                    });
+                }
+            }
+            Action::ScreenshotWindowWithOptions {
+                write_to_disk,
+                show_pointer,
+                path,
+                rule,
+            } => {
+                let focus = self.niri.layout.focus_with_output();
+                if let Some((mapped, output)) = focus {
+                    self.backend.with_primary_renderer(|renderer| {
+                        if let Err(err) = self.niri.screenshot_window(
+                            renderer,
+                            output,
+                            mapped,
+                            write_to_disk,
+                            show_pointer,
+                            path,
+                            Some(rule),
                         ) {
                             warn!("error taking screenshot: {err:?}");
                         }
@@ -1103,6 +1200,7 @@ impl State {
                 write_to_disk,
                 show_pointer,
                 path,
+                rule,
             } => {
                 let id = MappedId::specific(id);
                 if let Some((mapped, Some(output))) = self.niri.find_mapped_output_by_id(id) {
@@ -1114,6 +1212,7 @@ impl State {
                             write_to_disk,
                             show_pointer,
                             path,
+                            Some(rule),
                         ) {
                             warn!("error taking screenshot: {err:?}");
                         }
@@ -5354,6 +5453,7 @@ fn should_intercept_key<'a>(
     raw: &[Keysym],
     pressed: bool,
     mods: Modifiers,
+    consumed_modifiers: impl FnOnce(Keysym) -> Modifiers,
     disable_power_key_handling: bool,
     is_inhibiting_shortcuts: bool,
     is_locked: bool,
@@ -5371,6 +5471,7 @@ fn should_intercept_key<'a>(
         modified,
         raw,
         mods,
+        consumed_modifiers,
         disable_power_key_handling,
     );
     // If we don't have a bind, forward the key.
@@ -5424,6 +5525,7 @@ fn find_bind<'a, I: Iterator<Item = &'a Bind> + Clone>(
     modified: Option<Keysym>,
     raw: &[Keysym],
     mods: Modifiers,
+    consumed_modifiers: impl FnOnce(Keysym) -> Modifiers,
     disable_power_key_handling: bool,
 ) -> Option<Bind> {
     let _span = tracy_client::span!("find_bind");
@@ -5467,16 +5569,21 @@ fn find_bind<'a, I: Iterator<Item = &'a Bind> + Clone>(
 
     // A modifier key can trigger binds bound as the compositor mod key (`Mod`), by its own keysym
     // (like `Alt_L`), or as the modifier itself (like `Alt`). Return the first bind that matches.
-    let find = |mut bindings: I, key: Keysym| {
+    let find = |mut bindings: I, key: Keysym, effective_mods: Modifiers| {
         bindings
             .find(|bind| {
                 let bind_trigger = bind.key.trigger;
-                // Check that the bind modifiers match the held modifiers.
-                //
                 // Pass the bind's trigger itself since we'll check the trigger match below.
                 // (Note that this means mod_key is not properly checked when it matches the
                 // trigger.)
-                if !bind_matches_trigger(bind, bind_trigger, mod_key, mods) {
+                if !bind_matches_trigger(bind, bind_trigger, mod_key, effective_mods) {
+                    return false;
+                }
+
+                // xx-hotkey requires every held modifier, including those consumed by XKB.
+                if effective_mods != mods
+                    && matches!(bind.release_action(), Some(Action::XxHotkeyRelease(_)))
+                {
                     return false;
                 }
 
@@ -5492,7 +5599,7 @@ fn find_bind<'a, I: Iterator<Item = &'a Bind> + Clone>(
                     // Check it here.
                     if (bind_trigger == Trigger::CompositorMod
                         || bind_trigger == Trigger::Modifier(mod_key))
-                        && !mods.contains(mod_key.to_modifiers())
+                        && !effective_mods.contains(mod_key.to_modifiers())
                     {
                         return false;
                     }
@@ -5517,8 +5624,31 @@ fn find_bind<'a, I: Iterator<Item = &'a Bind> + Clone>(
             .cloned()
     };
 
-    let mut keys = modified.into_iter().chain(raw.iter().copied());
-    keys.find_map(|key| find(bindings.clone(), key))
+    if let Some(key) = modified {
+        if let Some(bind) = find(bindings.clone(), key, mods) {
+            return Some(bind);
+        }
+    }
+
+    if let Some(bind) = raw
+        .iter()
+        .copied()
+        .find_map(|key| find(bindings.clone(), key, mods))
+    {
+        return Some(bind);
+    }
+
+    let key = modified?;
+    if mods.is_empty() {
+        return None;
+    }
+
+    let modified_mods = mods.difference(consumed_modifiers(key));
+    if modified_mods == mods {
+        return None;
+    }
+
+    find(bindings, key, modified_mods)
 }
 
 fn trigger_matches_keysym(trigger: Trigger, key: Keysym, mod_key: ModKey) -> bool {
@@ -5621,6 +5751,88 @@ fn modifiers_from_state(mods: ModifiersState) -> Modifiers {
         modifiers |= Modifiers::ISO_LEVEL5_SHIFT;
     }
     modifiers
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+enum xkb_consumed_mode {
+    XKB_CONSUMED_MODE_GTK = 1,
+}
+
+extern "C" {
+    fn xkb_state_key_get_consumed_mods2(
+        state: *mut xkb::ffi::xkb_state,
+        key: xkb::ffi::xkb_keycode_t,
+        mode: xkb_consumed_mode,
+    ) -> xkb::ffi::xkb_mod_mask_t;
+}
+
+fn consumed_modifiers(
+    state: &xkb::State,
+    keymap: &xkb::Keymap,
+    key_code: xkb::Keycode,
+    key: Keysym,
+    mut held: Modifiers,
+) -> Modifiers {
+    // SAFETY: xkb_state is valid for the call.
+    let consumed_mask = unsafe {
+        xkb_state_key_get_consumed_mods2(
+            state.get_raw_ptr(),
+            key_code.raw(),
+            xkb_consumed_mode::XKB_CONSUMED_MODE_GTK,
+        )
+    };
+
+    if consumed_mask == 0 {
+        return Modifiers::empty();
+    }
+
+    // Keep Shift in letter shortcuts even when Caps Lock makes XKB return lowercase.
+    if key
+        .key_char()
+        .is_some_and(|c| c.to_lowercase().ne(c.to_uppercase()))
+    {
+        held.remove(Modifiers::SHIFT);
+    }
+
+    let mut consumed = Modifiers::empty();
+    let mut probe = None;
+    for (mod_name, flag) in [
+        (c"Control", Modifiers::CTRL),
+        (c"Shift", Modifiers::SHIFT),
+        (c"Mod1", Modifiers::ALT),
+        (c"Mod4", Modifiers::SUPER),
+        (c"Mod5", Modifiers::ISO_LEVEL3_SHIFT),
+        (c"Mod3", Modifiers::ISO_LEVEL5_SHIFT),
+    ] {
+        if !held.contains(flag) {
+            continue;
+        }
+        // SAFETY: keymap and mod_name are valid pointers.
+        let idx =
+            unsafe { xkb::ffi::xkb_keymap_mod_get_index(keymap.get_raw_ptr(), mod_name.as_ptr()) };
+        if idx >= 32 || (consumed_mask & (1 << idx)) == 0 {
+            continue;
+        }
+
+        // GTK can mark the whole chord consumed even when one modifier changes nothing.
+        let keep = !(1 << idx);
+        let probe = probe.get_or_insert_with(|| xkb::State::new(keymap));
+        probe.update_mask(
+            state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & keep,
+            state.serialize_mods(xkb::STATE_MODS_LATCHED) & keep,
+            state.serialize_mods(xkb::STATE_MODS_LOCKED) & keep,
+            0,
+            0,
+            state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        );
+        if probe.key_get_one_sym(key_code) != key {
+            consumed |= flag;
+        }
+    }
+
+    consumed
 }
 
 fn should_activate_monitors<I: InputBackend>(event: &InputEvent<I>) -> bool {
@@ -6299,6 +6511,7 @@ pub fn has_bind_shadowing_xx_hotkey(
             Some(keysym),
             &[],
             key.modifiers,
+            |_| Modifiers::empty(),
             config.input.disable_power_key_handling,
         )
         .is_some(),
@@ -6394,6 +6607,7 @@ mod tests {
             &[],
             pressed,
             mods,
+            |_| Modifiers::empty(),
             state.disable_power_key_handling,
             state.is_inhibiting,
             state.is_locked,

@@ -759,7 +759,7 @@ impl<W: LayoutElement> Tile<W> {
         Some(self.border.width())
     }
 
-    fn visual_border_width(&self) -> Option<f64> {
+    pub(crate) fn visual_border_width(&self) -> Option<f64> {
         if self.border.is_off() {
             return None;
         }
@@ -802,6 +802,46 @@ impl<W: LayoutElement> Tile<W> {
             .to_logical(self.scale);
 
         loc
+    }
+
+    pub(crate) fn render_shadow<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        location: Point<f64, Logical>,
+        is_active: bool,
+        draw_behind_window: bool,
+        push: &mut dyn FnMut(ShadowRenderElement),
+    ) {
+        let expanded_progress = self.expanded_progress();
+        // Invisible shadow geometry would still enlarge the screenshot.
+        if expanded_progress == 1. {
+            return;
+        }
+        let border_width = self.visual_border_width().unwrap_or(0.);
+        let radius = self
+            .window
+            .geometry_corner_radius()
+            .expanded_by(border_width as f32)
+            .scaled_by(1. - expanded_progress as f32);
+        // Capturing a window can override the shadow mask without changing the live tile.
+        let config = self
+            .options
+            .layout
+            .shadow
+            .merged_with(&self.window.rules().shadow);
+        let mut shadow = Shadow::new(config);
+        if !config.on || shadow.color(is_active).a == 0. {
+            return;
+        }
+        shadow.update_render_elements_draw_behind(
+            self.animated_tile_size(),
+            is_active,
+            radius,
+            self.scale,
+            1. - expanded_progress as f32,
+            draw_behind_window,
+        );
+        shadow.render(renderer, location, push);
     }
 
     pub fn tile_size(&self) -> Size<f64, Logical> {
@@ -1055,6 +1095,30 @@ impl<W: LayoutElement> Tile<W> {
         size
     }
 
+    pub(super) fn interactive_move_bounds(
+        &self,
+        include_decorations: bool,
+    ) -> Rectangle<f64, Logical> {
+        let size = self.animated_tile_size();
+        let mut surface_bounds = self.window.surface_bounds().to_f64();
+        surface_bounds.loc += self.window_loc();
+        let mut bounds = Rectangle::from_size(size).merge(surface_bounds);
+        if include_decorations && self.expanded_progress() < 1. {
+            if let Some(shadow) = self.shadow.bounds(size, self.scale) {
+                bounds = bounds.merge(shadow);
+            }
+            if !self.focus_ring.is_off() {
+                let width = self.focus_ring.width();
+                bounds = bounds.merge(Rectangle::new(
+                    (-width, -width).into(),
+                    size + Size::from((width * 2., width * 2.)),
+                ));
+            }
+        }
+        bounds.loc += self.bob_offset();
+        bounds
+    }
+
     pub fn bob_offset(&self) -> Point<f64, Logical> {
         if self.window.rules().baba_is_float != Some(true) {
             return Point::from((0., 0.));
@@ -1069,13 +1133,13 @@ impl<W: LayoutElement> Tile<W> {
         &self,
         mut ctx: RenderCtx<R>,
         location: Point<f64, Logical>,
+        scale: Scale<f64>,
         mut xray_pos: XrayPos,
         focus_ring: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         let _span = tracy_client::span!("Tile::render_inner");
 
-        let scale = Scale::from(self.scale);
         let fullscreen_progress = self.fullscreen_progress();
         let expanded_progress = self.expanded_progress();
 
@@ -1349,7 +1413,7 @@ impl<W: LayoutElement> Tile<W> {
         self.window.render_background_effect(
             ctx.as_gles(),
             area,
-            self.scale,
+            scale.x,
             clip_to_geometry,
             surface_anim_scale,
             radius,
@@ -1360,8 +1424,20 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn render<R: NiriRenderer>(
         &self,
+        ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        self.render_at_scale(ctx, location, self.scale.into(), xray_pos, focus_ring, push);
+    }
+
+    pub(super) fn render_at_scale<R: NiriRenderer>(
+        &self,
         mut ctx: RenderCtx<R>,
         location: Point<f64, Logical>,
+        output_scale: Scale<f64>,
         xray_pos: XrayPos,
         focus_ring: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
@@ -1372,6 +1448,7 @@ impl<W: LayoutElement> Tile<W> {
 
         let _span = tracy_client::span!("Tile::render");
 
+        // Animation textures stay at the tile's scale; direct surfaces use the target's.
         let scale = Scale::from(self.scale);
 
         let tile_alpha = self
@@ -1388,6 +1465,7 @@ impl<W: LayoutElement> Tile<W> {
             self.render_inner(
                 ctx.r(),
                 Point::new(0., 0.),
+                scale,
                 xray_pos,
                 focus_ring,
                 &mut |elem| elements.push(elem),
@@ -1415,6 +1493,7 @@ impl<W: LayoutElement> Tile<W> {
             self.render_inner(
                 ctx.r(),
                 Point::new(0., 0.),
+                scale,
                 xray_pos,
                 focus_ring,
                 &mut |elem| elements.push(elem),
@@ -1435,7 +1514,7 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         if !pushed {
-            self.render_inner(ctx, location, xray_pos, focus_ring, &mut |elem| push(elem));
+            self.render_inner(ctx, location, output_scale, xray_pos, focus_ring, push);
         }
     }
 
