@@ -1,4 +1,5 @@
 use niri_config::{Color, Config, ScreenshotBackground, ScreenshotPadding, WindowScreenshotRule};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::State;
 use smithay::utils::{Physical, Point, Size};
 
 use super::*;
@@ -225,34 +226,37 @@ fn shadow_respects_the_content_box_and_border() {
     assert_eq!(red(x + 99, y + 99), 255);
 }
 
+fn expand_red_window(f: &mut Fixture, mode: State) -> (i32, i32) {
+    let client = f.state.clients[0].id;
+    let surface = f.client(client).state.windows[0].surface.clone();
+    let window = f.client(client).window(&surface);
+    if mode == State::Fullscreen {
+        window.set_fullscreen(None);
+    } else {
+        window.set_maximized();
+    }
+    f.double_roundtrip(client);
+
+    let window = f.client(client).window(&surface);
+    let (_, configure) = window.configures_received.last().unwrap();
+    assert!(configure.states.contains(&mode));
+    let (width, height) = configure.size;
+    let buffer = window
+        .spbm
+        .create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &window.qh, ());
+    window.surface.attach(Some(&buffer), 0, 0);
+    window.set_size(width.try_into().unwrap(), height.try_into().unwrap());
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+    f.niri_complete_animations();
+    (width, height)
+}
+
 #[test]
 fn expanded_window_has_no_shadow_padding() {
-    use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_toplevel::State;
-
     for mode in [State::Fullscreen, State::Maximized] {
         let mut f = set_up_with_border(6.);
-        let client = f.state.clients[0].id;
-        let surface = f.client(client).state.windows[0].surface.clone();
-        let window = f.client(client).window(&surface);
-        if mode == State::Fullscreen {
-            window.set_fullscreen(None);
-        } else {
-            window.set_maximized();
-        }
-        f.double_roundtrip(client);
-
-        let window = f.client(client).window(&surface);
-        let (_, configure) = window.configures_received.last().unwrap();
-        assert!(configure.states.contains(&mode));
-        let (width, height) = configure.size;
-        let buffer = window
-            .spbm
-            .create_u32_rgba_buffer(u32::MAX, 0, 0, u32::MAX, &window.qh, ());
-        window.surface.attach(Some(&buffer), 0, 0);
-        window.set_size(width.try_into().unwrap(), height.try_into().unwrap());
-        window.ack_last_and_commit();
-        f.double_roundtrip(client);
-        f.niri_complete_animations();
+        let (width, height) = expand_red_window(&mut f, mode);
 
         let (size, pixels) = capture(
             &mut f,
@@ -272,6 +276,39 @@ fn expanded_window_has_no_shadow_padding() {
                 .all(|px| *px == [255, 0, 0, 255]),
             "{mode:?}"
         );
+    }
+}
+
+#[test]
+fn fullscreen_capture_respects_window_opacity() {
+    for (backdrop, ignore, expected) in [
+        ("transparent", false, 191),
+        ("#10203080", false, 191),
+        ("black", false, 255),
+        ("transparent", true, 255),
+    ] {
+        let config = Config::parse_mem(&format!(
+            r#"window-rule {{
+                fullscreen-backdrop-color "{backdrop}"
+                opacity 0.75
+            }}"#
+        ))
+        .unwrap();
+        let mut f = set_up(config);
+        expand_red_window(&mut f, State::Fullscreen);
+        if ignore {
+            f.niri()
+                .layout
+                .with_windows_mut(|w, _| w.toggle_ignore_opacity_window_rule());
+        }
+
+        let (_, pixels) = capture(&mut f, WindowScreenshotRule::default()).unwrap();
+        let pixel = &pixels[..4];
+        assert!(
+            pixel[3].abs_diff(expected) <= 1,
+            "{backdrop} ignore={ignore}: {pixel:?}, expected alpha {expected}"
+        );
+        assert_eq!(pixel, &[pixel[3], 0, 0, pixel[3]]);
     }
 }
 
