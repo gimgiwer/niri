@@ -7043,6 +7043,12 @@ impl Niri {
 
         let _span = tracy_client::span!("Niri::screenshot_window");
 
+        // An interactive move may still refer to an output that was unplugged.
+        ensure!(
+            self.output_exists(output),
+            "cannot capture a window on a disconnected output"
+        );
+
         let mut resolved = self.config.borrow().screenshot.clone();
         resolved.merge_with(&mapped.rules().screenshot);
         if let Some(opts) = options {
@@ -7110,9 +7116,16 @@ impl Niri {
                     ScreenshotBackground::Color(color) => color.a > 0.,
                     ScreenshotBackground::Desktop => true,
                 };
-                tile.render_shadow(ctx.renderer, shadow_loc, draw_behind_window, &mut |elem| {
-                    shadow_elements.push(elem.into());
-                });
+                let is_active = self.layout.window_has_active_decorations(&mapped.window);
+                tile.render_shadow(
+                    ctx.renderer,
+                    shadow_loc,
+                    is_active,
+                    draw_behind_window,
+                    &mut |elem| {
+                        shadow_elements.push(elem.into());
+                    },
+                );
             }
         }
 

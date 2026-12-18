@@ -5166,6 +5166,21 @@ impl<W: LayoutElement> Layout<W> {
             .find(|tile| tile.window().id() == window)
     }
 
+    pub(crate) fn window_has_active_decorations(&self, window: &W::Id) -> bool {
+        if let Some(move_) = self.interactive_move.as_ref().and_then(|x| x.moving()) {
+            return move_.tile.window().id() == window;
+        }
+
+        // In the overview each workspace on the active monitor has its own active window.
+        self.is_active
+            && self.active_monitor_ref().is_some_and(|mon| {
+                mon.workspaces
+                    .iter()
+                    .filter_map(|ws| ws.active_window())
+                    .any(|win| win.id() == window)
+            })
+    }
+
     pub(crate) fn window_pos_in_wallpaper(
         &self,
         output: &Output,
