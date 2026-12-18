@@ -313,12 +313,26 @@ pub fn make_screenshot_path(config: &Config) -> anyhow::Result<Option<PathBuf>> 
     Ok(Some(path))
 }
 
+/// Convert the renderer's premultiplied RGBA into straight-alpha PNG data in place.
 pub fn write_png_rgba8(
     w: impl Write,
     width: u32,
     height: u32,
-    pixels: &[u8],
+    pixels: &mut [u8],
 ) -> Result<(), png::EncodingError> {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        match alpha {
+            0 => pixel[..3].fill(0),
+            255 => (),
+            _ => {
+                for channel in &mut pixel[..3] {
+                    let value = (u32::from(*channel) * 255 + alpha / 2) / alpha;
+                    *channel = std::cmp::min(value, 255) as u8;
+                }
+            }
+        }
+    }
     let mut encoder = png::Encoder::new(w, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
