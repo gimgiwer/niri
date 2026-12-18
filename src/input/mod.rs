@@ -939,6 +939,18 @@ impl State {
         self.run_held_input_releases(binds, time);
     }
 
+    pub(crate) fn release_inputs_on_pause(&mut self) {
+        // Clear keys before the next session event. Release actions may themselves
+        // switch VT or suspend, so defer just those actions.
+        let time = InputTime::now();
+        let binds = self.take_held_input_releases(time);
+        if !binds.is_empty() {
+            self.niri.event_loop.insert_idle(move |state| {
+                state.run_held_input_releases(binds, time);
+            });
+        }
+    }
+
     pub(crate) fn take_held_input_releases(&mut self, time: InputTime) -> Vec<Bind> {
         let mut binds = Vec::new();
         let keyboard = self.niri.seat.get_keyboard().unwrap();
@@ -987,7 +999,8 @@ impl State {
                 .map(|(_, bind)| bind),
         );
 
-        // Forget the rest of the input state: the releases will never arrive.
+        // A synthetic release must not confirm a window selection.
+        self.niri.cancel_mru();
         self.niri.clear_input_state();
         binds
     }
