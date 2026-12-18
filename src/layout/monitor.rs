@@ -1665,13 +1665,18 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
+        self.fullscreen_tile_above_top_layer().map(Tile::window)
+    }
+
+    pub(crate) fn fullscreen_tile_above_top_layer(&self) -> Option<&Tile<W>> {
         // Render above the top layer only if the view is stationary.
         if self.workspace_switch.is_some() || self.overview_progress.is_some() {
             return None;
         }
 
-        let ws = &self.workspaces[self.active_workspace_idx];
-        ws.fullscreen_window_above_top_layer()
+        self.active_workspace_ref()
+            .scrolling()
+            .fullscreen_tile_above_top_layer()
     }
 
     pub fn render_above_top_layer(&self) -> bool {

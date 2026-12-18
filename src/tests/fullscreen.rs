@@ -384,3 +384,251 @@ fn maximized_min_size() {
     "
     );
 }
+
+#[test]
+fn fullscreen_scanout_uses_visible_opacity() {
+    use smithay::backend::drm::compositor::FrameFlags;
+
+    use crate::backend::tty::frame_flags;
+
+    let scanout = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+        | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+        | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
+    for (backdrop, opacity, ignore, alpha, opaque_width, allowed) in [
+        ("transparent", 1., false, u32::MAX, 0, true),
+        ("black", 0.75, false, u32::MAX, 0, true),
+        ("transparent", 0.75, false, u32::MAX, 0, false),
+        ("#10203080", 0.75, false, u32::MAX, 0, false),
+        ("#10203080", 1., false, u32::MAX, 0, true),
+        ("transparent", 0.75, true, u32::MAX, 0, true),
+        ("transparent", 1., false, 0, 0, false),
+        ("transparent", 1., false, 0, 1919, false),
+        ("transparent", 1., false, 0, 1920, true),
+    ] {
+        let config = Config::parse_mem(&format!(
+            r#"window-rule {{
+                fullscreen-backdrop-color "{backdrop}"
+                opacity {opacity:.2}
+            }}"#
+        ))
+        .unwrap();
+        let (mut f, id, surface) = set_up_with_config(config);
+        let output = f.niri_output(1);
+        let window_id = f.niri().layout.focus().unwrap().window.clone();
+        f.niri().layout.toggle_fullscreen(&window_id);
+        f.double_roundtrip(id);
+        let client = f.client(id);
+        let region = client
+            .state
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&client.qh, ());
+        if opaque_width > 0 {
+            region.add(0, 0, opaque_width, 1080);
+        }
+        let window = client.window(&surface);
+        let buffer = window
+            .spbm
+            .create_u32_rgba_buffer(0, 0, 0, alpha, &window.qh, ());
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.set_opaque_region(Some(&region));
+        region.destroy();
+        window.set_size(1920, 1080);
+        window.ack_last_and_commit();
+        f.double_roundtrip(id);
+        f.niri_complete_animations();
+        if ignore {
+            f.niri()
+                .layout
+                .with_windows_mut(|w, _| w.toggle_ignore_opacity_window_rule());
+        }
+
+        let niri = f.niri();
+        assert!(niri
+            .layout
+            .monitor_for_output(&output)
+            .unwrap()
+            .render_above_top_layer());
+        for restricted in [false, true] {
+            let primary = if restricted {
+                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+            } else {
+                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+            };
+            {
+                let debug = &mut niri.config.borrow_mut().debug;
+                debug.enable_overlay_planes = true;
+                debug.restrict_primary_scanout_to_matching_format = restricted;
+                debug.disable_direct_scanout = false;
+            }
+            let flags = frame_flags(niri, &output);
+            let expected = if allowed {
+                primary | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
+            } else {
+                FrameFlags::empty()
+            };
+            assert_eq!(
+                flags & scanout,
+                expected,
+                "{backdrop} {opacity} {ignore} {alpha} {opaque_width}"
+            );
+            assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+            niri.config.borrow_mut().debug.disable_direct_scanout = true;
+            assert!(!frame_flags(niri, &output).intersects(scanout));
+        }
+    }
+}
+
+#[test]
+fn fullscreen_backdrop_color_window_rule_transparent() {
+    let config = r##"
+    // Default layout backdrop color is opaque black.
+    window-rule {
+        fullscreen-backdrop-color "transparent"
+        opacity 0.75
+    }
+    "##;
+    let config = Config::parse_mem(config).unwrap();
+    let (mut f, id, surface) = set_up_with_config(config);
+
+    let niri = f.niri();
+    let mapped = niri.layout.windows().next().unwrap().1;
+    let window_id = mapped.window.clone();
+
+    // Toggle fullscreen.
+    niri.layout.toggle_fullscreen(&window_id);
+    f.double_roundtrip(id);
+
+    let window = f.client(id).window(&surface);
+    window.ack_last_and_commit();
+    f.roundtrip(id);
+
+    let tile = f.niri().layout.find_tile_for_window(&window_id).unwrap();
+
+    // Window rule overrides backdrop color to transparent.
+    assert_eq!(
+        tile.fullscreen_backdrop_color(),
+        niri_config::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
+    );
+    // Transparent backdrop must not emit a solid color quad.
+    assert!(!tile.renders_fullscreen_backdrop());
+    // Window preserves its configured opacity since the background is drawn underneath.
+    assert_eq!(tile.effective_window_alpha(), 0.75);
+}
+
+#[test]
+fn fullscreen_backdrop_color_window_rule_custom_hex() {
+    let config = r##"
+    window-rule {
+        fullscreen-backdrop-color "#123456"
+        opacity 0.60
+    }
+    "##;
+    let config = Config::parse_mem(config).unwrap();
+    let (mut f, id, surface) = set_up_with_config(config);
+
+    let niri = f.niri();
+    let mapped = niri.layout.windows().next().unwrap().1;
+    let window_id = mapped.window.clone();
+
+    // Toggle fullscreen.
+    niri.layout.toggle_fullscreen(&window_id);
+    f.double_roundtrip(id);
+
+    let window = f.client(id).window(&surface);
+    window.ack_last_and_commit();
+    f.roundtrip(id);
+
+    let tile = f.niri().layout.find_tile_for_window(&window_id).unwrap();
+
+    // Assert exact custom hex color decoded and resolved.
+    let expected_color = niri_config::Color {
+        r: 0x12 as f32 / 255.0,
+        g: 0x34 as f32 / 255.0,
+        b: 0x56 as f32 / 255.0,
+        a: 1.0,
+    };
+    assert_eq!(tile.fullscreen_backdrop_color(), expected_color);
+    // Opaque backdrop quad must be emitted.
+    assert!(tile.renders_fullscreen_backdrop());
+    // Opaque backdrop animates window opacity towards 1.0 at fullscreen.
+    assert_eq!(tile.effective_window_alpha(), 1.0);
+}
+
+#[test]
+fn fullscreen_backdrop_color_fallback_to_layout() {
+    // 1. Fallback to default black layout backdrop when no window-rule matches.
+    {
+        let config = r##"
+        window-rule {
+            match app-id="unmatched-app"
+            fullscreen-backdrop-color "transparent"
+        }
+        "##;
+        let config = Config::parse_mem(config).unwrap();
+        let (mut f, id, surface) = set_up_with_config(config);
+
+        let niri = f.niri();
+        let mapped = niri.layout.windows().next().unwrap().1;
+        let window_id = mapped.window.clone();
+
+        niri.layout.toggle_fullscreen(&window_id);
+        f.double_roundtrip(id);
+        f.client(id).window(&surface).ack_last_and_commit();
+        f.roundtrip(id);
+
+        let tile = f.niri().layout.find_tile_for_window(&window_id).unwrap();
+
+        assert_eq!(
+            tile.fullscreen_backdrop_color(),
+            niri_config::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }
+        );
+        assert!(tile.renders_fullscreen_backdrop());
+    }
+
+    // 2. Fallback to custom layout backdrop color when no window-rule matches.
+    {
+        let config = r##"
+        layout {
+            fullscreen-backdrop-color "#fedcba"
+        }
+        window-rule {
+            match app-id="unmatched-app"
+            fullscreen-backdrop-color "transparent"
+        }
+        "##;
+        let config = Config::parse_mem(config).unwrap();
+        let (mut f, id, surface) = set_up_with_config(config);
+
+        let niri = f.niri();
+        let mapped = niri.layout.windows().next().unwrap().1;
+        let window_id = mapped.window.clone();
+
+        niri.layout.toggle_fullscreen(&window_id);
+        f.double_roundtrip(id);
+        f.client(id).window(&surface).ack_last_and_commit();
+        f.roundtrip(id);
+
+        let tile = f.niri().layout.find_tile_for_window(&window_id).unwrap();
+
+        let expected_color = niri_config::Color {
+            r: 0xfe as f32 / 255.0,
+            g: 0xdc as f32 / 255.0,
+            b: 0xba as f32 / 255.0,
+            a: 1.0,
+        };
+        assert_eq!(tile.fullscreen_backdrop_color(), expected_color);
+        assert!(tile.renders_fullscreen_backdrop());
+    }
+}
