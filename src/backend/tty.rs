@@ -31,7 +31,6 @@ use smithay::backend::drm::{
 };
 use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLDevice, EGLDisplay};
-use smithay::backend::input::InputTime;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
@@ -1564,7 +1563,11 @@ impl Tty {
 
         event_loop
             .insert_source(notifier, move |event, _, state| {
+                let paused = matches!(&event, SessionEvent::PauseSession);
                 state.backend.tty().on_session_event(&mut state.niri, event);
+                if paused {
+                    state.release_inputs_on_pause();
+                }
             })
             .unwrap();
 
@@ -1854,19 +1857,14 @@ impl Tty {
             SessionEvent::PauseSession => {
                 debug!("pausing session");
 
-                // We won't receive key or button releases for whatever is held down while the
-                // session is paused, so forget about all of it.
-                //
-                // Slightly cursed to do from an idle... But we don't have State here conveniently,
-                // and it should be fine to delay this until the loop callback.
-                niri.event_loop
-                    .insert_idle(|state| state.release_held_inputs(InputTime::now()));
-
                 self.gpu_gate.open_allowed.store(false, Ordering::SeqCst);
                 self.cancel_gpu_work(niri);
                 self.libinput.suspend();
 
                 for device in self.devices.values_mut() {
+                    if !device.drm.is_active() {
+                        continue;
+                    }
                     device.drm.pause();
 
                     if let Some(lease_state) = &mut device.drm_lease_state {
