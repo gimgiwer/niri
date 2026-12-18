@@ -2990,6 +2990,10 @@ impl<W: LayoutElement> ScrollingSpace<W> {
     }
 
     pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
+        self.fullscreen_tile_above_top_layer().map(Tile::window)
+    }
+
+    pub(super) fn fullscreen_tile_above_top_layer(&self) -> Option<&Tile<W>> {
         // Render above the top layer if we're on a fullscreen window and the view is stationary.
         if self.columns.is_empty() {
             return None;
@@ -3004,7 +3008,7 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return None;
         }
 
-        Some(col.tiles[col.active_tile_idx].window())
+        Some(&col.tiles[col.active_tile_idx])
     }
 
     pub fn render<R: NiriRenderer>(
