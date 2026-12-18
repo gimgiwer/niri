@@ -5580,6 +5580,13 @@ fn find_bind<'a, I: Iterator<Item = &'a Bind> + Clone>(
                     return false;
                 }
 
+                // xx-hotkey requires every held modifier, including those consumed by XKB.
+                if effective_mods != mods
+                    && matches!(bind.release_action(), Some(Action::XxHotkeyRelease(_)))
+                {
+                    return false;
+                }
+
                 // Binds that consist only of generic modifiers can be hit in any order (trigger key
                 // does not have to be the last). This is consistent with how these types of binds
                 // work elsewhere.

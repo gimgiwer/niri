@@ -3072,8 +3072,8 @@ fn hotkey_recommit_while_held() {
     ");
 }
 
-fn run_us_xkb(config: &str, input: &str) -> String {
-    let config = format!(
+fn us_xkb_config(config: &str) -> String {
+    format!(
         r#"
         input {{
             keyboard {{
@@ -3088,8 +3088,38 @@ fn run_us_xkb(config: &str, input: &str) -> String {
         }}
         {config}
         "#
-    );
-    run(&config, input)
+    )
+}
+
+fn run_us_xkb(config: &str, input: &str) -> String {
+    run(&us_xkb_config(config), input)
+}
+
+#[test]
+fn hotkeys_keep_explicit_modifiers() {
+    use smithay::input::keyboard::keysyms::{KEY_equal, KEY_plus};
+
+    let input = "+LWIN +LFSH +AE12 -AE12";
+    let bind = |state: &State| state.bind_key_hotkey(KEY_plus, HotkeyModifiers::Super);
+    let events = run_hotkeys(&us_xkb_config(""), bind, input);
+    assert!(events.contains("hotkey bound"), "{events}");
+    assert!(!events.contains("hotkey triggered"), "{events}");
+    assert!(!events.contains("hotkey released"), "{events}");
+    assert!(events.contains("surface key pressed: 13"), "{events}");
+    assert!(events.contains("surface key released: 13"), "{events}");
+
+    let config = us_xkb_config("binds { Mod+plus { close-window; }; }");
+    let events = run_hotkeys(&config, bind, input);
+    assert!(events.contains("hotkey denied"), "{events}");
+    assert!(events.contains("niri test-action"), "{events}");
+
+    let bind = |state: &State| {
+        state.bind_key_hotkey(KEY_equal, HotkeyModifiers::Super | HotkeyModifiers::Shift)
+    };
+    let events = run_hotkeys(&config, bind, input);
+    assert!(events.contains("hotkey triggered"), "{events}");
+    assert!(events.contains("hotkey released"), "{events}");
+    assert!(!events.contains("niri test-action"), "{events}");
 }
 
 #[test]
