@@ -587,7 +587,7 @@ impl ConnectorScan {
         mut connectors: impl Iterator<Item = connector::State>,
     ) {
         // After system sleep we may have missed hotplug events.
-        *self = if pm == SystemPmState::Running
+        *self = if matches!(pm, SystemPmState::Running | SystemPmState::Quiescing)
             && power == Some(PowerState::Suspended)
             && (self.is_complete() || matches!(self, Self::PausedIdle))
             && connectors.all(|state| state == connector::State::Disconnected)
@@ -6058,7 +6058,7 @@ mod tests {
         let mut scan = complete();
         scan.pause(SystemPmState::Running, suspended, disconnected());
         scan.pause(SystemPmState::Quiescing, suspended, disconnected());
-        assert!(scan.needs_resume_probe(false));
+        assert!(!scan.needs_resume_probe(false));
 
         let waking = PowerState::WakingUp {
             generation: 1,
@@ -6073,12 +6073,15 @@ mod tests {
                 Some(PowerState::Active),
                 Disconnected,
             ),
-            (SystemPmState::Quiescing, suspended, Disconnected),
         ] {
             let mut scan = complete();
             scan.pause(pm, power, [Disconnected, state].into_iter());
             assert!(scan.needs_resume_probe(false));
         }
+
+        let mut scan = complete();
+        scan.pause(SystemPmState::Quiescing, suspended, disconnected());
+        assert!(!scan.needs_resume_probe(false));
 
         let mut partial = ConnectorScan::Scanned {
             unreadable: HashSet::from([control::from_u32(17).unwrap()]),
