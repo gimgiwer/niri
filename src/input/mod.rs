@@ -6504,6 +6504,7 @@ pub fn has_bind_shadowing_xx_hotkey(
             Some(keysym),
             &[],
             key.modifiers,
+            |_| Modifiers::empty(),
             config.input.disable_power_key_handling,
         )
         .is_some(),
