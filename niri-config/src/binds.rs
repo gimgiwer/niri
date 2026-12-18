@@ -277,11 +277,19 @@ pub enum Action {
         Option<String>,
     ),
     #[knuffel(skip)]
+    ScreenshotWindowWithOptions {
+        write_to_disk: bool,
+        show_pointer: bool,
+        path: Option<String>,
+        rule: crate::window_rule::WindowScreenshotRule,
+    },
+    #[knuffel(skip)]
     ScreenshotWindowById {
         id: u64,
         write_to_disk: bool,
         show_pointer: bool,
         path: Option<String>,
+        rule: crate::window_rule::WindowScreenshotRule,
     },
     ToggleKeyboardShortcutsInhibit,
     CloseWindow,
@@ -588,9 +596,11 @@ pub enum Action {
     TestAction,
 }
 
-impl From<niri_ipc::Action> for Action {
-    fn from(value: niri_ipc::Action) -> Self {
-        match value {
+impl TryFrom<niri_ipc::Action> for Action {
+    type Error = miette::Error;
+
+    fn try_from(value: niri_ipc::Action) -> Result<Self, Self::Error> {
+        Ok(match value {
             niri_ipc::Action::Quit { skip_confirmation } => Self::Quit(skip_confirmation),
             niri_ipc::Action::ChangeVt { vt } => Self::ChangeVt(vt),
             niri_ipc::Action::PowerOffMonitors {} => Self::PowerOffMonitors,
@@ -607,22 +617,40 @@ impl From<niri_ipc::Action> for Action {
                 path,
             } => Self::ScreenshotScreen(write_to_disk, show_pointer, path),
             niri_ipc::Action::ScreenshotWindow {
-                id: None,
-                write_to_disk,
-                show_pointer,
-                path,
-            } => Self::ScreenshotWindow(write_to_disk, show_pointer, path),
-            niri_ipc::Action::ScreenshotWindow {
-                id: Some(id),
-                write_to_disk,
-                show_pointer,
-                path,
-            } => Self::ScreenshotWindowById {
                 id,
                 write_to_disk,
                 show_pointer,
                 path,
-            },
+                include_shadows,
+                window_background,
+                padding,
+                padding_background,
+            } => {
+                let rule = crate::WindowScreenshotRule {
+                    include_shadows,
+                    window_background: window_background.as_deref().map(str::parse).transpose()?,
+                    padding: padding.as_deref().map(str::parse).transpose()?,
+                    padding_background: padding_background
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()?,
+                };
+                match id {
+                    Some(id) => Self::ScreenshotWindowById {
+                        id,
+                        write_to_disk,
+                        show_pointer,
+                        path,
+                        rule,
+                    },
+                    None => Self::ScreenshotWindowWithOptions {
+                        write_to_disk,
+                        show_pointer,
+                        path,
+                        rule,
+                    },
+                }
+            }
             niri_ipc::Action::ToggleKeyboardShortcutsInhibit {} => {
                 Self::ToggleKeyboardShortcutsInhibit
             }
@@ -959,7 +987,7 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),
             niri_ipc::Action::LoadConfigFile { path } => Self::LoadConfigFile(path),
             niri_ipc::Action::ForceSendFrameCallbacks {} => Self::ForceSendFrameCallbacks,
-        }
+        })
     }
 }
 
