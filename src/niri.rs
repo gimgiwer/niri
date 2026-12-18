@@ -2602,6 +2602,10 @@ impl State {
                 self.set_lid_closed(is_closed);
             }
             Login1ToNiri::PrepareForSleep(start) => {
+                if start {
+                    // Closing the lid can suspend the system without a VT switch.
+                    self.release_inputs_on_pause();
+                }
                 trace!(
                     "login1 {}",
                     if start { "going to sleep" } else { "woke up" }
