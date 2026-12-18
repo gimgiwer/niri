@@ -33,10 +33,8 @@ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface}
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-use smithay::backend::renderer::{
-    buffer_has_alpha, DebugFlags, ImportDma, ImportEgl, RendererSuper,
-};
+use smithay::backend::renderer::utils::with_renderer_surface_state;
+use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
@@ -56,7 +54,6 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{DeviceFd, Rectangle, Transform};
-use smithay::wayland::compositor::with_states;
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -69,7 +66,6 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use crate::layout::LayoutElement;
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
@@ -83,6 +79,60 @@ const SUPPORTED_COLOR_FORMATS_10BIT: [Fourcc; 3] =
 
 // Smithay should fall back to Xrgb/Xbgr automatically if needed.
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
+
+pub(crate) fn frame_flags(niri: &Niri, output: &Output) -> FrameFlags {
+    let debug = &niri.config.borrow().debug;
+
+    let primary_scanout_flag = if debug.restrict_primary_scanout_to_matching_format {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+    } else {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+    };
+    let mut flags = primary_scanout_flag | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+
+    // Overlay planes are opt-in because they can hurt performance on some systems.
+    if debug.enable_overlay_planes {
+        flags.insert(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    }
+
+    let needs_blending = niri
+        .layout
+        .monitor_for_output(output)
+        .and_then(|mon| mon.fullscreen_tile_above_top_layer())
+        .is_some_and(|tile| {
+            if tile.effective_window_alpha() < 1. {
+                return true;
+            }
+
+            // Smithay includes the entire surface in the opaque region for XRGB buffers.
+            let surface = tile.window().toplevel().wl_surface();
+            let opaque = with_renderer_surface_state(surface, |state| {
+                let (Some(size), Some(regions)) = (state.surface_size(), state.opaque_regions())
+                else {
+                    return false;
+                };
+                let rect = Rectangle::from_size(size);
+                regions == [rect] || rect.subtract_rects(regions.iter().copied()).is_empty()
+            });
+            opaque != Some(true)
+        });
+
+    if debug.disable_direct_scanout || needs_blending {
+        flags.remove(primary_scanout_flag);
+        flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    }
+    if debug.disable_cursor_plane {
+        flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+    }
+    if debug.skip_cursor_only_updates_during_vrr {
+        let output_state = niri.output_state.get(output).unwrap();
+        if output_state.frame_clock.vrr() {
+            flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
+        }
+    }
+
+    flags
+}
 
 pub struct Tty {
     config: Rc<RefCell<Config>>,
@@ -1933,93 +1983,7 @@ impl Tty {
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
         }
 
-        // Overlay planes are disabled by default as they cause weird performance issues on my
-        // system.
-        let flags = {
-            let debug = &self.config.borrow().debug;
-
-            let primary_scanout_flag = if debug.restrict_primary_scanout_to_matching_format {
-                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
-            } else {
-                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
-            };
-            let mut flags = primary_scanout_flag | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
-
-            if debug.enable_overlay_planes {
-                flags.insert(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-            }
-            if debug.disable_direct_scanout {
-                flags.remove(primary_scanout_flag);
-                flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-            }
-
-            let fullscreen_window_has_transparency = niri
-                .layout
-                .monitors()
-                .find(|mon| mon.output() == output)
-                .and_then(|mon| {
-                    let mapped = mon.fullscreen_window_above_top_layer()?;
-                    Some((mon, mapped))
-                })
-                .is_some_and(|(mon, mapped)| {
-                    let rules = mapped.rules();
-                    let effective_backdrop = rules
-                        .fullscreen_backdrop_color
-                        .unwrap_or(mon.options().layout.fullscreen_backdrop_color);
-                    if effective_backdrop.a < 1.0 {
-                        return true;
-                    }
-                    let opacity = if mapped.is_ignoring_opacity_window_rule() {
-                        1.0
-                    } else {
-                        rules.opacity.unwrap_or(1.0)
-                    };
-                    if opacity < 1.0 {
-                        return true;
-                    }
-                    with_states(mapped.toplevel().wl_surface(), |states| {
-                        states
-                            .data_map
-                            .get::<RendererSurfaceStateUserData>()
-                            .and_then(|data| data.lock().ok())
-                            .map(|state| {
-                                let has_alpha = state
-                                    .buffer()
-                                    .and_then(|b| buffer_has_alpha(b))
-                                    .unwrap_or(false);
-                                if !has_alpha {
-                                    return false;
-                                }
-                                if let Some(size) = state.surface_size() {
-                                    let surf_rect = Rectangle::from_size(size);
-                                    if let Some(opaque) = state.opaque_regions() {
-                                        return !surf_rect
-                                            .subtract_rects(opaque.iter().copied())
-                                            .is_empty();
-                                    }
-                                }
-                                true
-                            })
-                            .unwrap_or(false)
-                    })
-                });
-
-            if fullscreen_window_has_transparency {
-                flags.remove(primary_scanout_flag);
-                flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-            }
-            if debug.disable_cursor_plane {
-                flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
-            }
-            if debug.skip_cursor_only_updates_during_vrr {
-                let output_state = niri.output_state.get(output).unwrap();
-                if output_state.frame_clock.vrr() {
-                    flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
-                }
-            }
-
-            flags
-        };
+        let flags = frame_flags(niri, output);
 
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
