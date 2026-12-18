@@ -35,6 +35,7 @@ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface}
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
 use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -54,7 +55,7 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{DeviceFd, Transform};
+use smithay::utils::{DeviceFd, Rectangle, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -420,6 +421,60 @@ fn prune_pending_device_inits<D, K: Eq + Hash>(
         pending.cancel(event_loop);
         false
     });
+}
+
+pub(crate) fn frame_flags(niri: &Niri, output: &Output) -> FrameFlags {
+    let debug = &niri.config.borrow().debug;
+
+    let primary_scanout_flag = if debug.restrict_primary_scanout_to_matching_format {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+    } else {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+    };
+    let mut flags = primary_scanout_flag | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+
+    // Overlay planes are opt-in because they can hurt performance on some systems.
+    if debug.enable_overlay_planes {
+        flags.insert(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    }
+
+    let needs_blending = niri
+        .layout
+        .monitor_for_output(output)
+        .and_then(|mon| mon.fullscreen_tile_above_top_layer())
+        .is_some_and(|tile| {
+            if tile.effective_window_alpha() < 1. {
+                return true;
+            }
+
+            // Smithay includes the entire surface in the opaque region for XRGB buffers.
+            let surface = tile.window().toplevel().wl_surface();
+            let opaque = with_renderer_surface_state(surface, |state| {
+                let (Some(size), Some(regions)) = (state.surface_size(), state.opaque_regions())
+                else {
+                    return false;
+                };
+                let rect = Rectangle::from_size(size);
+                regions == [rect] || rect.subtract_rects(regions.iter().copied()).is_empty()
+            });
+            opaque != Some(true)
+        });
+
+    if debug.disable_direct_scanout || needs_blending {
+        flags.remove(primary_scanout_flag);
+        flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    }
+    if debug.disable_cursor_plane {
+        flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+    }
+    if debug.skip_cursor_only_updates_during_vrr {
+        let output_state = niri.output_state.get(output).unwrap();
+        if output_state.frame_clock.vrr() {
+            flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
+        }
+    }
+
+    flags
 }
 
 pub struct Tty {
@@ -3789,37 +3844,7 @@ impl Tty {
             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
         }
 
-        // Overlay planes are disabled by default as they cause weird performance issues on my
-        // system.
-        let flags = {
-            let debug = &self.config.borrow().debug;
-
-            let primary_scanout_flag = if debug.restrict_primary_scanout_to_matching_format {
-                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
-            } else {
-                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
-            };
-            let mut flags = primary_scanout_flag | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
-
-            if debug.enable_overlay_planes {
-                flags.insert(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-            }
-            if debug.disable_direct_scanout {
-                flags.remove(primary_scanout_flag);
-                flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
-            }
-            if debug.disable_cursor_plane {
-                flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
-            }
-            if debug.skip_cursor_only_updates_during_vrr {
-                let output_state = niri.output_state.get(output).unwrap();
-                if output_state.frame_clock.vrr() {
-                    flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
-                }
-            }
-
-            flags
-        };
+        let flags = frame_flags(niri, output);
 
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
