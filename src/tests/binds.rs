@@ -3070,6 +3070,8 @@ fn hotkey_recommit_while_held() {
         surface key released: 125
         surface modifiers: depressed=0, latched=0, locked=0, group=0
     ");
+}
+
 fn run_us_xkb(config: &str, input: &str) -> String {
     let config = format!(
         r#"
