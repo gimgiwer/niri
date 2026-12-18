@@ -252,6 +252,9 @@ pub struct Niri {
     /// Whether the at-startup=true window rules are active.
     pub is_at_startup: bool,
 
+    /// Reconsider the default monitor once the initial GPU probes finish.
+    pub(crate) startup_focus_pending: bool,
+
     /// Clock for driving animations.
     pub clock: Clock,
 
@@ -886,6 +889,13 @@ impl State {
 
     fn refresh(&mut self) {
         let _span = tracy_client::span!("State::refresh");
+
+        if self.niri.startup_focus_pending
+            && !matches!(&self.backend, Backend::Tty(tty) if tty.has_pending_outputs())
+        {
+            self.niri.startup_focus_pending = false;
+            self.focus_default_monitor();
+        }
 
         // Handle commits for surfaces whose blockers cleared this cycle. This should happen before
         // layout.refresh() since this is where these surfaces handle commits.
@@ -1957,6 +1967,12 @@ impl State {
             output_config_changed = true;
         }
 
+        if config.debug.disable_idle_drm_device_suspend
+            != old_config.debug.disable_idle_drm_device_suspend
+        {
+            output_config_changed = true;
+        }
+
         // FIXME: move backdrop rendering into layout::Monitor, then this will become unnecessary.
         if config.overview.backdrop_color != old_config.overview.backdrop_color {
             output_config_changed = true;
@@ -2606,6 +2622,11 @@ impl State {
                 trace!("login1 lid {}", if is_closed { "closed" } else { "opened" });
                 self.set_lid_closed(is_closed);
             }
+            Login1ToNiri::SleepInhibitor(fd) => {
+                if let Some(tty) = self.backend.tty_checked() {
+                    tty.set_sleep_inhibitor(fd);
+                }
+            }
             Login1ToNiri::PrepareForSleep(start) => {
                 trace!(
                     "login1 {}",
@@ -2617,6 +2638,7 @@ impl State {
                     get_monotonic_time() + POWER_KEY_IGNORE_AFTER_WAKE
                 };
                 self.niri.ignore_power_key_until = Some(until);
+                self.backend.on_prepare_for_sleep(&mut self.niri, start);
             }
         }
     }
@@ -2959,6 +2981,7 @@ impl Niri {
                 |_, _, state| {
                     let _span = tracy_client::span!("startup timeout");
                     state.niri.is_at_startup = false;
+                    state.niri.startup_focus_pending = false;
                     state.niri.recompute_window_rules();
                     state.niri.recompute_layer_rules();
                     TimeoutAction::Drop
@@ -2980,6 +3003,7 @@ impl Niri {
             is_session_instance,
             start_time: Instant::now(),
             is_at_startup: true,
+            startup_focus_pending: false,
             clock: animation_clock,
 
             layout,
