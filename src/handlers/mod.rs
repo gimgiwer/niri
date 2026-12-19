@@ -669,12 +669,7 @@ impl VirtualPointerHandler for State {
 
 impl DrmLeaseHandler for State {
     fn drm_lease_state(&mut self, node: DrmNode) -> Option<&mut DrmLeaseState> {
-        self.backend
-            .tty()
-            .get_device_from_node(node)?
-            .drm_lease_state
-            .as_mut()
-
+        Some(self.backend.tty().drm_lease_state(node))
     }
 
     fn lease_request(
